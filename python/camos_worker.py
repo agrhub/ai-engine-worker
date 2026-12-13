@@ -1,0 +1,666 @@
+#!/usr/bin/env python3
+"""
+Reference inference worker (contract 1): one process per (model, device), spoken to in JSON lines on stdin/stdout.
+See docs/WORKER-PROTOCOL.md. stderr is the worker's log.
+
+This file holds the protocol, the supervision hooks and the `null` backend (fixed answers, for the contract tests and for
+checking a host without any model). Real backends (onnx, openvino...) are classes with load() and infer() registered in BACKENDS.
+"""
+import base64
+import json
+import os
+import sys
+import time
+
+CONTRACT = 1
+VERSION = "0.1.0"
+
+STARTED = time.time()
+
+
+def log(msg):
+    sys.stderr.write("camos_worker: %s\n" % msg)
+    sys.stderr.flush()
+
+
+class WorkerError(Exception):
+    def __init__(self, code, message=""):
+        Exception.__init__(self, message or code)
+        self.code = code
+        self.message = message or code
+
+
+class NullBackend(object):
+    """Answers what it was told to: options.fixed is a list of {label, classId, confidence, box:[x,y,w,h]} returned for every frame;
+    options.delayMs makes each frame take that long (to test timeouts and dropped frames)."""
+    name = "null"
+
+    def __init__(self, options):
+        self.fixed = options.get("fixed") or []
+        self.delay = float(options.get("delayMs", 0)) / 1000.0
+        for d in self.fixed:
+            box = d.get("box")
+            if not isinstance(d.get("label"), str) or not isinstance(box, list) or len(box) != 4:
+                raise WorkerError("BAD_MODEL", "a fixed detection needs a label and a box [x, y, w, h]")
+
+    def infer(self, frame):
+        if self.delay:
+            time.sleep(self.delay)
+        return [dict({"label": d["label"], "classId": int(d.get("classId", -1)), "confidence": float(d.get("confidence", 0.9)),
+                 "box": [float(v) for v in d["box"]]}, **({"attributes": d["attributes"]} if isinstance(d.get("attributes"), dict) else {})) for d in self.fixed]
+
+
+BACKENDS = {"null": NullBackend}
+
+
+def frame_bytes(frame):
+    """the frame's bytes: inline (b64) or in a file (path); the host owns the file and may reuse it after the answer"""
+    if not isinstance(frame, dict):
+        raise WorkerError("BAD_FRAME", "a frame is {format, width, height, path | b64}")
+    if "b64" in frame:
+        try:
+            return base64.b64decode(frame["b64"])
+        except Exception:
+            raise WorkerError("BAD_FRAME", "b64 is not base64")
+    if "path" in frame:
+        n = frame.get("bytes")   # a host that reuses one file for every frame says how much of it is this frame
+        if n is not None and not (isinstance(n, int) and not isinstance(n, bool) and n >= 0):
+            raise WorkerError("BAD_FRAME", "bytes is a count")
+        try:
+            with open(frame["path"], "rb") as f:
+                data = f.read() if n is None else f.read(n)
+        except OSError as e:
+            raise WorkerError("BAD_FRAME", "cannot read %s: %s" % (frame["path"], e))
+        if n is not None and len(data) != n:
+            raise WorkerError("BAD_FRAME", "%s holds %d bytes, the frame says %d" % (frame["path"], len(data), n))
+        return data
+    raise WorkerError("BAD_FRAME", "a frame has path or b64")
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# onnx backend: ONNX Runtime on CPU, DirectML or CUDA. Needs numpy, onnxruntime and opencv (cv2); without them it is simply not in `backends`.
+# Decoders: "yolo" (Ultralytics YOLOv8/11 output [1, 4 + classes, N], letterboxed input) and "rtdetr" (outputs logits [1, 300, classes] and
+# boxes [1, 300, 4] as normalised cx, cy, w, h, input stretched to the square).
+# ---------------------------------------------------------------------------------------------------------------------------------------
+
+COCO = ["person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light", "fire hydrant", "stop sign",
+        "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella",
+        "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove", "skateboard",
+        "surfboard", "tennis racket", "bottle", "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange",
+        "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant", "bed", "dining table", "toilet", "tv",
+        "laptop", "mouse", "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase",
+        "scissors", "teddy bear", "hair drier", "toothbrush"]
+
+# the newest ONNX opset the runtime takes on each device (DirectML 1.20 cannot load the opset 18 export of YOLO11: export it again with opset 17)
+OPSET_MAX = {"cpu": 21, "cuda": 21, "dml": 17}
+
+# ... and no newer than the installed ONNX Runtime reads (a board with Python 3.8 can only have ORT up to 1.16: opset 19)
+_ORT_OPSET = ((1, 18), 21), ((1, 17), 20), ((1, 15), 19), ((1, 14), 18), ((1, 13), 17)
+
+
+def ort_opset_max(version):
+    """the newest default-domain opset an ONNX Runtime of this version string takes (21 for 1.18 and later, 19 for 1.15 and 1.16...)"""
+    try:
+        v = tuple(int(x) for x in version.split(".")[:2])
+    except ValueError:
+        return 21
+    for since, opset in _ORT_OPSET:
+        if v >= since:
+            return opset
+    return 16
+
+
+def _varint(b, i):
+    n = shift = 0
+    while True:
+        c = b[i]
+        i += 1
+        n |= (c & 0x7F) << shift
+        if not c & 0x80:
+            return n, i
+        shift += 7
+
+
+def onnx_opset(path):
+    """the default-domain opset of an .onnx file, read from the protobuf (ModelProto.opset_import is field 8: {domain 1, version 2})"""
+    with open(path, "rb") as f:
+        b = f.read()
+    i, found = 0, None
+    n = len(b)
+    while i < n:
+        key, i = _varint(b, i)
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            _, i = _varint(b, i)
+        elif wire == 1:
+            i += 8
+        elif wire == 5:
+            i += 4
+        elif wire == 2:
+            ln, i = _varint(b, i)
+            if field == 8:
+                j, end, domain, ver = i, i + ln, "", None
+                while j < end:
+                    k, j = _varint(b, j)
+                    if k & 7 == 0:
+                        v, j = _varint(b, j)
+                        if k >> 3 == 2:
+                            ver = v
+                    elif k & 7 == 2:
+                        sl, j = _varint(b, j)
+                        if k >> 3 == 1:
+                            domain = b[j:j + sl].decode("utf-8", "replace")
+                        j += sl
+                    else:
+                        break
+                if domain in ("", "ai.onnx") and ver is not None:
+                    found = ver
+            i += ln
+        else:
+            break
+    return found
+
+
+def nms(boxes, scores, iou):
+    import numpy as np
+    idx = np.argsort(-scores)
+    keep = []
+    while idx.size:
+        i = idx[0]
+        keep.append(i)
+        if idx.size == 1:
+            break
+        rest = idx[1:]
+        xx1 = np.maximum(boxes[i, 0], boxes[rest, 0])
+        yy1 = np.maximum(boxes[i, 1], boxes[rest, 1])
+        xx2 = np.minimum(boxes[i, 2], boxes[rest, 2])
+        yy2 = np.minimum(boxes[i, 3], boxes[rest, 3])
+        inter = np.maximum(0, xx2 - xx1) * np.maximum(0, yy2 - yy1)
+        a = (boxes[i, 2] - boxes[i, 0]) * (boxes[i, 3] - boxes[i, 1])
+        b = (boxes[rest, 2] - boxes[rest, 0]) * (boxes[rest, 3] - boxes[rest, 1])
+        idx = rest[inter / (a + b - inter + 1e-9) <= iou]
+    return keep
+
+
+def _device(device):
+    """('cpu', None), ('dml', None) or ('cuda', 0) from a device name like cpu, dml, directml, cuda, cuda:1"""
+    d = (device or "cpu").lower()
+    if d == "cpu":
+        return "cpu", None
+    if d in ("dml", "directml"):
+        return "dml", None
+    if d == "cuda" or d.startswith("cuda:"):
+        return "cuda", int(d.split(":")[1]) if ":" in d else 0
+    raise WorkerError("NO_DEVICE", "the onnx backend runs on cpu, dml or cuda[:N], not %s" % device)
+
+
+class OnnxBackend(object):
+    name = "onnx"
+
+    def __init__(self, options):
+        import numpy as np
+        import cv2
+        import onnxruntime as ort
+        self.np, self.cv2 = np, cv2
+        path = options.get("path")
+        if not path or not os.path.isfile(path):
+            raise WorkerError("BAD_MODEL", "the model file %s does not exist" % path)
+        kind, index = _device(options.get("device"))
+        self.device = options.get("device", "cpu")
+        opset = onnx_opset(path)
+        cap = int(options.get("maxOpset", min(OPSET_MAX[kind], ort_opset_max(getattr(ort, "__version__", "")))))
+        if opset is not None and opset > cap:
+            raise WorkerError("BAD_MODEL", "the model is opset %d, %s takes up to %d: export it again with opset %d" % (opset, kind, cap, cap))
+        self.opset = opset
+        provider = {"cpu": "CPUExecutionProvider", "dml": "DmlExecutionProvider", "cuda": "CUDAExecutionProvider"}[kind]
+        if provider not in ort.get_available_providers():
+            raise WorkerError("NO_DEVICE", "%s is not in this build (have %s)" % (provider, ", ".join(ort.get_available_providers())))
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        providers = [provider]
+        if kind == "cpu":
+            so.intra_op_num_threads = int(options.get("threads", 2))
+        elif kind == "dml":
+            so.enable_mem_pattern = False
+            so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        else:
+            providers = [("CUDAExecutionProvider", {"device_id": index})]
+        sess = None
+        # DirectML fails on some graphs at the full optimisation level: try the lower ones
+        levels = [ort.GraphOptimizationLevel.ORT_ENABLE_ALL]
+        if kind == "dml":
+            levels += [ort.GraphOptimizationLevel.ORT_ENABLE_BASIC, ort.GraphOptimizationLevel.ORT_DISABLE_ALL]
+        last = None
+        for lvl in levels:
+            try:
+                so.graph_optimization_level = lvl
+                sess = ort.InferenceSession(path, so, providers=providers)
+                break
+            except Exception as e:
+                last = e
+        if sess is None:
+            raise WorkerError("BAD_MODEL", "cannot load %s: %s" % (os.path.basename(path), str(last)[:200]))
+        # the runtime may quietly fall back to the CPU: refuse that, a host that asked for a GPU wants to know
+        if kind != "cpu" and sess.get_providers()[0] != provider:
+            raise WorkerError("NO_DEVICE", "%s did not take the model (running on %s)" % (provider, sess.get_providers()[0]))
+        self.sess = sess
+        self.in_name = sess.get_inputs()[0].name
+        shape = sess.get_inputs()[0].shape
+        side = shape[2] if isinstance(shape[2], int) else int(options.get("input", 640))
+        self.size = side
+        # the input may not be square (the vehicle attribute model is 256 wide and 192 high): width and height as the model says
+        self.in_h = side
+        self.in_w = shape[3] if isinstance(shape[3], int) else side
+        self.uint8 = sess.get_inputs()[0].type == "tensor(uint8)"
+        self.pad = int(options.get("pad", 114))   # the grey of the letterbox (the CamOS models were trained with black: 0)
+        outs = sess.get_outputs()
+        self.decoder = options.get("decoder") or ("rtdetr" if len(outs) == 2 else "yolo")
+        if self.decoder not in ("yolo", "rtdetr", "attr"):
+            raise WorkerError("BAD_MODEL", "unknown decoder %s" % self.decoder)
+        self.conf = float(options.get("conf", 0.25))
+        self.iou = float(options.get("iou", 0.45))
+        self.names = options.get("classes") or COCO
+        # attr: one score per class, the first `split` classes are one attribute (colour), the rest another (type): the label is the best of
+        # the first, attributes.type the best of the rest; a best score not above conf gives "other"
+        self.split = int(options.get("split", 10))
+
+    def _image(self, frame):
+        np, cv2 = self.np, self.cv2
+        fmt, data = frame["format"], frame["data"]
+        if fmt == "jpeg":
+            img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                raise WorkerError("BAD_FRAME", "not a JPEG")
+            return img
+        w, h = frame.get("width"), frame.get("height")
+        ch = 1 if fmt == "gray8" else 3
+        if not (isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0) or len(data) != w * h * ch:
+            raise WorkerError("BAD_FRAME", "%s needs width x height x %d bytes" % (fmt, ch))
+        img = np.frombuffer(data, dtype=np.uint8).reshape(h, w, ch)
+        if fmt == "rgb24":
+            return np.ascontiguousarray(img[:, :, ::-1])
+        if fmt == "gray8":
+            return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        return img
+
+    def infer(self, frame):
+        np, cv2 = self.np, self.cv2
+        img = self._image(frame)
+        h0, w0 = img.shape[:2]
+        sz = self.size
+        if self.decoder in ("yolo", "attr"):
+            tw, th = self.in_w, self.in_h
+            r = min(tw / w0, th / h0)
+            nw, nh = int(round(w0 * r)), int(round(h0 * r))
+            res = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+            top, left = (th - nh) // 2, (tw - nw) // 2
+            g = self.pad
+            pad = cv2.copyMakeBorder(res, top, th - nh - top, left, tw - nw - left, cv2.BORDER_CONSTANT, value=(g, g, g))
+            chw = np.ascontiguousarray(pad[:, :, ::-1].transpose(2, 0, 1))
+            blob = (chw if self.uint8 else chw.astype(np.float32) / 255.0)[None]
+        else:
+            res = cv2.resize(img, (sz, sz), interpolation=cv2.INTER_LINEAR)
+            blob = np.ascontiguousarray(res[:, :, ::-1].transpose(2, 0, 1).astype(np.float32) / 255.0)[None]
+        outs = self.sess.run(None, {self.in_name: blob})
+        found = []
+        if self.decoder == "attr":
+            s = outs[0][0]
+            first, rest = s[:self.split], s[self.split:len(self.names)]
+            ci = int(first.argmax())
+            ti = int(rest.argmax()) if len(rest) else 0
+            color = self.names[ci] if float(first[ci]) > self.conf else "other"
+            kind = self.names[self.split + ti] if len(rest) and float(rest[ti]) > self.conf else "other"
+            return [{"label": color, "classId": ci, "confidence": round(float(first[ci]), 4), "box": [0.0, 0.0, 1.0, 1.0],
+                     "attributes": {"type": kind, "typeConfidence": round(float(rest[ti]), 4) if len(rest) else 0.0}}]
+        if self.decoder == "yolo":
+            p = outs[0][0]
+            if p.shape[0] > p.shape[1]:   # YOLOv5 [N, 5 + classes: x y w h objectness classes...]: the columns of YOLOv8 are the other way
+                p = p[:, [0, 1, 2, 3] + list(range(5, p.shape[1]))]
+            else:
+                p = p.T
+            cs = p[:, 4:]
+            cid = cs.argmax(1)
+            conf = cs[np.arange(len(p)), cid]
+            m = conf >= self.conf
+            p, cid, conf = p[m], cid[m], conf[m]
+            if len(p):
+                cx, cy, w, hh = p[:, 0], p[:, 1], p[:, 2], p[:, 3]
+                b = np.stack([cx - w / 2, cy - hh / 2, cx + w / 2, cy + hh / 2], 1)
+                b[:, [0, 2]] = (b[:, [0, 2]] - left) / r
+                b[:, [1, 3]] = (b[:, [1, 3]] - top) / r
+                for i in nms(b + cid[:, None] * 10000.0, conf, self.iou):
+                    found.append((int(cid[i]), float(conf[i]), b[i][0], b[i][1], b[i][2], b[i][3]))
+        else:
+            logits, boxes = outs[0][0], outs[1][0]
+            s = 1.0 / (1.0 + np.exp(-logits))
+            cid = s.argmax(1)
+            conf = s[np.arange(len(s)), cid]
+            m = conf >= self.conf
+            for c, sc, bb in zip(cid[m], conf[m], boxes[m]):
+                cx, cy, w, hh = bb
+                found.append((int(c), float(sc), (cx - w / 2) * w0, (cy - hh / 2) * h0, (cx + w / 2) * w0, (cy + hh / 2) * h0))
+        out = []
+        for c, sc, x1, y1, x2, y2 in found:
+            x1, y1, x2, y2 = max(0.0, x1), max(0.0, y1), min(float(w0), x2), min(float(h0), y2)
+            if x2 <= x1 or y2 <= y1:
+                continue
+            # plain Python numbers: the answer is written as JSON, which numpy scalars (float32) are not
+            out.append({"label": self.names[c] if c < len(self.names) else str(c), "classId": int(c), "confidence": round(float(sc), 4),
+                        "box": [round(float(x1 / w0), 5), round(float(y1 / h0), 5), round(float((x2 - x1) / w0), 5), round(float((y2 - y1) / h0), 5)]})
+        return out
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# ocr backend: PaddleOCR PP-OCRv4 (text detection DB + text recognition CTC), the pipeline of PaddleOCR without Paddle: both models are ONNX.
+# load options: det (path of the detection model), rec (path of the recognition model), keys (the character list, one per line); the answer to a
+# frame is one detection per text line: label "text", the box that holds it, attributes.text and attributes.points ("x,y;x,y;x,y;x,y" in pixels,
+# clockwise from the top left).
+# ---------------------------------------------------------------------------------------------------------------------------------------
+
+class OcrBackend(object):
+    name = "ocr"
+    MEAN = (0.485, 0.456, 0.406)
+    STD = (0.229, 0.224, 0.225)
+
+    def __init__(self, options):
+        import numpy as np
+        import cv2
+        import onnxruntime as ort
+        self.np, self.cv2 = np, cv2
+        for k in ("det", "rec", "keys"):
+            if not options.get(k) or not os.path.isfile(options[k]):
+                raise WorkerError("BAD_MODEL", "the ocr backend needs the file %s (got %s)" % (k, options.get(k)))
+        kind, index = _device(options.get("device"))
+        if kind == "dml":
+            raise WorkerError("NO_DEVICE", "the ocr backend runs on cpu or cuda")
+        provider = {"cpu": "CPUExecutionProvider", "cuda": "CUDAExecutionProvider"}[kind]
+        if provider not in ort.get_available_providers():
+            raise WorkerError("NO_DEVICE", "%s is not in this build" % provider)
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        if kind == "cpu":
+            so.intra_op_num_threads = int(options.get("threads", 2))
+        providers = [provider] if kind == "cpu" else [("CUDAExecutionProvider", {"device_id": index})]
+        try:
+            self.det = ort.InferenceSession(options["det"], so, providers=providers)
+            self.rec = ort.InferenceSession(options["rec"], so, providers=providers)
+        except Exception as e:
+            raise WorkerError("BAD_MODEL", "cannot load the ocr models: %s" % str(e)[:200])
+        with open(options["keys"], encoding="utf-8") as f:
+            keys = f.read().split("\n")
+        if keys and keys[-1] == "":
+            keys.pop()
+        self.table = ["blank"] + keys + [" "]
+        self.limit = int(options.get("limitSideLen", 960))
+        self.thresh = float(options.get("thresh", 0.3))
+        self.box_thresh = float(options.get("boxThresh", 0.6))
+        self.unclip_ratio = float(options.get("unclipRatio", 1.6))
+        self.min_score = float(options.get("conf", 0.5))   # lines the recognition is less sure of than this are dropped
+        self.decoder = "ocr"
+
+    def _image(self, frame):
+        return OnnxBackend._image(self, frame)
+
+    def _mini_box(self, contour):
+        cv2, np = self.cv2, self.np
+        rect = cv2.minAreaRect(contour)
+        pts = sorted(cv2.boxPoints(rect).tolist(), key=lambda p: p[0])
+        left, right = pts[:2], pts[2:]
+        tl, bl = (left[0], left[1]) if left[0][1] <= left[1][1] else (left[1], left[0])
+        tr, br = (right[0], right[1]) if right[0][1] <= right[1][1] else (right[1], right[0])
+        return np.array([tl, tr, br, bl], dtype=np.float32), min(rect[1])
+
+    def _unclip(self, box):
+        np, cv2 = self.np, self.cv2
+        area = cv2.contourArea(box)
+        length = cv2.arcLength(box, True)
+        if length <= 0:
+            return None
+        dist = area * self.unclip_ratio / length
+        # the offset polygon of a rectangle (what pyclipper gives PaddleOCR): the rectangle grown by dist on every side, along its own axes
+        tl, tr, br, bl = box
+        un, vn = np.linalg.norm(tr - tl), np.linalg.norm(bl - tl)
+        if un == 0 or vn == 0:
+            return None
+        u, v = (tr - tl) / un * dist, (bl - tl) / vn * dist
+        return np.array([tl - u - v, tr + u - v, br + u + v, bl - u + v], dtype=np.float32)
+
+    def _boxes(self, prob, w0, h0):
+        np, cv2 = self.np, self.cv2
+        hh, ww = prob.shape
+        bitmap = (prob > self.thresh).astype(np.uint8)
+        contours, _ = cv2.findContours(bitmap * 255, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        out = []
+        for c in contours[:1000]:
+            box, side = self._mini_box(c)
+            if side < 3:
+                continue
+            xs, ys = box[:, 0], box[:, 1]
+            x0, x1 = int(np.clip(np.floor(xs.min()), 0, ww - 1)), int(np.clip(np.ceil(xs.max()), 0, ww - 1))
+            y0, y1 = int(np.clip(np.floor(ys.min()), 0, hh - 1)), int(np.clip(np.ceil(ys.max()), 0, hh - 1))
+            mask = np.zeros((y1 - y0 + 1, x1 - x0 + 1), dtype=np.uint8)
+            cv2.fillPoly(mask, [(box - [x0, y0]).astype(np.int32)], 1)
+            score = float(cv2.mean(prob[y0:y1 + 1, x0:x1 + 1], mask)[0])
+            if score < self.box_thresh:
+                continue
+            grown = self._unclip(box)
+            if grown is None:
+                continue
+            big, side = self._mini_box(grown.reshape(-1, 1, 2))
+            if side < 5:
+                continue
+            big[:, 0] = np.clip(big[:, 0] / ww * w0, 0, w0)
+            big[:, 1] = np.clip(big[:, 1] / hh * h0, 0, h0)
+            out.append((big, score))
+        # top to bottom, then left to right; boxes whose tops are less than 10 pixels apart are on the same row (as PaddleOCR sorts them)
+        out.sort(key=lambda b: (float(b[0][0][1]), float(b[0][0][0])))
+        for i in range(len(out) - 1):
+            for j in range(i, -1, -1):
+                if abs(float(out[j + 1][0][0][1]) - float(out[j][0][0][1])) < 10 and float(out[j + 1][0][0][0]) < float(out[j][0][0][0]):
+                    out[j], out[j + 1] = out[j + 1], out[j]
+                else:
+                    break
+        return out
+
+    def _crop(self, img, box):
+        np, cv2 = self.np, self.cv2
+        w = int(max(np.linalg.norm(box[0] - box[1]), np.linalg.norm(box[2] - box[3])))
+        h = int(max(np.linalg.norm(box[0] - box[3]), np.linalg.norm(box[1] - box[2])))
+        if w < 1 or h < 1:
+            return None
+        dst = np.array([[0, 0], [w, 0], [w, h], [0, h]], dtype=np.float32)
+        crop = cv2.warpPerspective(img, cv2.getPerspectiveTransform(box, dst), (w, h), borderMode=cv2.BORDER_REPLICATE, flags=cv2.INTER_CUBIC)
+        if h / float(w) >= 1.5:   # a vertical line: turn it
+            crop = np.rot90(crop)
+        return crop
+
+    def _recognise(self, crop):
+        np, cv2 = self.np, self.cv2
+        shape = self.rec.get_inputs()[0].shape
+        ih = shape[2] if isinstance(shape[2], int) else 48
+        h, w = crop.shape[:2]
+        rw = min(max(int(np.ceil(ih * w / float(h))), 8), 3200)
+        res = cv2.resize(crop, (rw, ih))
+        x = res[:, :, ::-1].astype(np.float32).transpose(2, 0, 1) / 255.0
+        x = ((x - 0.5) / 0.5)[None].astype(np.float32)
+        logits = self.rec.run(None, {self.rec.get_inputs()[0].name: x})[0][0]
+        idx = logits.argmax(1)
+        prob = logits[np.arange(len(idx)), idx]
+        chars, scores, last = [], [], 0
+        for i, p in zip(idx, prob):
+            if i != 0 and i != last and i < len(self.table):
+                chars.append(self.table[i])
+                scores.append(float(p))
+            last = i
+        return "".join(chars), (sum(scores) / len(scores) if scores else 0.0)
+
+    def infer(self, frame):
+        np, cv2 = self.np, self.cv2
+        img = self._image(frame)
+        h0, w0 = img.shape[:2]
+        ratio = 1.0
+        if max(h0, w0) > self.limit:
+            ratio = self.limit / float(max(h0, w0))
+        rh = max(int(round(h0 * ratio / 32.0)) * 32, 32)
+        rw = max(int(round(w0 * ratio / 32.0)) * 32, 32)
+        res = cv2.resize(img, (rw, rh))
+        x = res[:, :, ::-1].astype(np.float32) / 255.0
+        x = ((x - np.array(self.MEAN, dtype=np.float32)) / np.array(self.STD, dtype=np.float32)).transpose(2, 0, 1)[None].astype(np.float32)
+        prob = self.det.run(None, {self.det.get_inputs()[0].name: x})[0][0, 0]
+        out = []
+        for box, dscore in self._boxes(prob, w0, h0):
+            crop = self._crop(img, box)
+            if crop is None:
+                continue
+            text, score = self._recognise(crop)
+            if not text or score < self.min_score:
+                continue
+            x1, y1, x2, y2 = float(box[:, 0].min()), float(box[:, 1].min()), float(box[:, 0].max()), float(box[:, 1].max())
+            out.append({"label": "text", "classId": 0, "confidence": round(score, 4),
+                        "box": [round(x1 / w0, 5), round(y1 / h0, 5), round((x2 - x1) / w0, 5), round((y2 - y1) / h0, 5)],
+                        "attributes": {"text": text, "points": ";".join("%.1f,%.1f" % (p[0], p[1]) for p in box), "boxScore": round(dscore, 4)}})
+        return out
+
+
+try:
+    import numpy  # noqa: F401
+    import cv2  # noqa: F401
+    import onnxruntime  # noqa: F401
+    BACKENDS["onnx"] = OnnxBackend
+    BACKENDS["ocr"] = OcrBackend
+except ImportError as _e:
+    log("no onnx backend: %s" % _e)
+
+
+def _has(provider):
+    try:
+        import onnxruntime
+        return provider in onnxruntime.get_available_providers()
+    except ImportError:
+        return False
+
+
+class Worker(object):
+    def __init__(self):
+        self.models = {}
+        self.frames = 0
+        self.errors = 0
+        self.total_ms = 0.0
+        self.running = True
+
+    # ---- operations: each takes the request and returns the fields of the answer
+    def op_hello(self, req):
+        return {"contract": CONTRACT, "worker": "python", "version": VERSION, "backends": sorted(BACKENDS), "pid": os.getpid(),
+                "frameTransports": ["b64", "path"],
+                "devices": ["cpu"] + (["dml"] if "onnx" in BACKENDS and _has("DmlExecutionProvider") else [])
+                + (["cuda"] if "onnx" in BACKENDS and _has("CUDAExecutionProvider") else [])}
+
+    def op_load(self, req):
+        name = req.get("model")
+        if not isinstance(name, str) or not name:
+            raise WorkerError("BAD_REQUEST", "load needs a model name")
+        backend = req.get("backend", "null")
+        cls = BACKENDS.get(backend)
+        if cls is None:
+            raise WorkerError("NO_BACKEND", "no backend %s here (have %s)" % (backend, ", ".join(sorted(BACKENDS))))
+        options = req.get("options") or {}
+        options = dict(options, device=req.get("device", "cpu"))
+        if "path" in req:
+            options = dict(options, path=req["path"])
+        backend_obj = cls(options)
+        self.models[name] = backend_obj
+        out = {"model": name, "backend": backend, "device": req.get("device", "cpu")}
+        if hasattr(backend_obj, "opset"):   # what the host may want to know about the model it loaded
+            out["opset"] = backend_obj.opset
+        if hasattr(backend_obj, "decoder"):
+            out["decoder"] = backend_obj.decoder
+        return out
+
+    def op_unload(self, req):
+        self.models.pop(req.get("model"), None)
+        return {"models": sorted(self.models)}
+
+    def op_infer(self, req):
+        m = self.models.get(req.get("model"))
+        if m is None:
+            raise WorkerError("NO_MODEL", "model %s is not loaded" % req.get("model"))
+        frame = req.get("frame")
+        if not (isinstance(frame, dict) and frame.get("format") in ("jpeg", "bgr24", "rgb24", "gray8")):
+            raise WorkerError("BAD_FRAME", "a frame is {format: jpeg | bgr24 | rgb24 | gray8, width, height, path | b64}")
+        data = frame_bytes(frame)
+        t0 = time.time()
+        found = m.infer({"format": frame["format"], "width": frame.get("width"), "height": frame.get("height"), "data": data})
+        ms = (time.time() - t0) * 1000.0
+        self.frames += 1
+        self.total_ms += ms
+        return {"model": req["model"], "ts": req.get("ts", 0), "ms": round(ms, 3), "detections": found}
+
+    def op_ping(self, req):
+        return {"uptimeMs": int((time.time() - STARTED) * 1000), "models": sorted(self.models)}
+
+    def op_stats(self, req):
+        return {"frames": self.frames, "errors": self.errors, "avgMs": round(self.total_ms / self.frames, 3) if self.frames else 0.0}
+
+    def op_shutdown(self, req):
+        self.running = False
+        return {}
+
+    def handle(self, req):
+        rid = req.get("id") if isinstance(req, dict) else None
+        try:
+            if not isinstance(req, dict) or not isinstance(req.get("op"), str):
+                raise WorkerError("BAD_REQUEST", "a request is a JSON object with an op")
+            fn = getattr(self, "op_" + req["op"], None)
+            if fn is None:
+                raise WorkerError("BAD_OP", "unknown op %s" % req["op"])
+            out = fn(req)
+            out["id"] = rid
+            out["ok"] = True
+            return out
+        except WorkerError as e:
+            self.errors += 1
+            return {"id": rid, "ok": False, "error": e.code, "message": e.message}
+        except Exception as e:   # a bug or a bad model must not end the worker
+            self.errors += 1
+            log("internal error: %r" % (e,))
+            return {"id": rid, "ok": False, "error": "INTERNAL", "message": str(e)}
+
+
+def main():
+    w = Worker()
+    # the answers go out on the real stdout; whatever a library prints meanwhile (onnxruntime prints "EP Error ... Falling back to CPU"
+    # on stdout) goes to stderr, so a stray line never reaches the host that reads JSON lines
+    out = sys.stdout
+    sys.stdout = sys.stderr
+    try:
+        _serve(w, out)
+    finally:
+        sys.stdout = out
+
+
+def _serve(w, out):
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except ValueError:
+            ans = {"id": None, "ok": False, "error": "BAD_JSON", "message": "not JSON"}
+        else:
+            ans = w.handle(req)
+        try:
+            text = json.dumps(ans, separators=(",", ":"))
+        except (TypeError, ValueError) as e:   # a backend gave something that is not JSON: say so, do not end the worker
+            log("answer is not JSON: %r" % (e,))
+            text = json.dumps({"id": ans.get("id") if isinstance(ans, dict) else None, "ok": False, "error": "INTERNAL",
+                               "message": "the answer is not JSON: %s" % e}, separators=(",", ":"))
+        out.write(text + "\n")
+        out.flush()
+        if not w.running:
+            break
+    log("bye")
+
+
+if __name__ == "__main__":
+    main()

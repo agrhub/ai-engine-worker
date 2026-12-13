@@ -1,0 +1,62 @@
+# Releasing
+
+## Version and tag
+
+`VERSION` in `python/camos_worker.py` is the worker version; the release tag is `v<VERSION>`. The protocol contract is `CONTRACT` in the same file.
+
+## Assets of a release
+
+```
+ai-engine-worker-<version>-linux-x86_64-cpu.tar.gz      contains linux-x86_64/cpu/camos_worker_py + THIRD_PARTY_NOTICES_python.txt
+ai-engine-worker-<version>-linux-arm64-cpu.tar.gz       contains linux-arm64/cpu/camos_worker_py + notices
+ai-engine-worker-<version>-linux-x86_64-cuda.tar.gz     optional, 1.2 GB or more
+manifest.json
+manifest.json.sig
+```
+
+The folder inside the archive is the layout a host expects: `<workerRoot>/<platform>/<flavour>/camos_worker_py`.
+
+## manifest.json
+
+```json
+{
+  "schema": 1,
+  "version": "0.1.0",
+  "contract": { "min": 1, "max": 1 },
+  "released": "2026-12-13",
+  "packages": [
+    {
+      "platform": "linux-x86_64",
+      "flavour": "cpu",
+      "file": "ai-engine-worker-0.1.0-linux-x86_64-cpu.tar.gz",
+      "size": 80000000,
+      "sha256": "<hex>",
+      "glibc": "2.35",
+      "needs": []
+    }
+  ]
+}
+```
+
+- `platform`: `linux-x86_64`, `linux-arm64` (the same names `WorkerLocator` uses).
+- `flavour`: `cpu`, `cuda`. A `cuda` package lists what the host must provide in `needs` (for example `nvidia-driver>=525`, `cuda12`, `cudnn9`).
+- `contract`: the range of protocol contracts this worker speaks. A host refuses a package whose range does not contain the contract it speaks.
+- `glibc`: the least glibc the package runs on.
+
+## Signing
+
+`manifest.json.sig` is the raw Ed25519 signature (base64) of the exact bytes of `manifest.json`. The public key is `release-signing.pub` in this
+repository (PEM). The private key is never stored in this repository. Because the manifest carries the SHA-256 of every package, verifying
+the manifest and then each file is enough.
+
+```
+openssl pkeyutl -sign -rawin -inkey release-signing.pem -in manifest.json | base64 -w0 > manifest.json.sig
+openssl pkeyutl -verify -rawin -pubin -inkey release-signing.pub -in manifest.json -sigfile <(base64 -d manifest.json.sig)
+```
+
+## Steps
+
+1. Build each package (see README), run the worker tests (`TEST_MODELS`), pack the archives.
+2. Write `manifest.json`, sign it, check the signature with the public key.
+3. `gh release create v<VERSION> <assets...> --title "Worker <VERSION>" --notes-file <notes>`.
+4. Download the assets of the release again and check every SHA-256 against the manifest.
