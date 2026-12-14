@@ -12,8 +12,11 @@ such as CamOS. The host starts one worker per model and device and talks to it i
 
 | Platform | Flavour | Notes |
 |---|---|---|
-| `linux-x86_64` | `cpu` | glibc 2.35 or later (built on Ubuntu 22.04) |
-| `linux-arm64` | `cpu` | glibc 2.35 or later (Graviton, ARM servers, boards) |
+| `linux-x86_64` | `cpu` | glibc 2.28 or later: Ubuntu 20.04+, Debian 10+, RHEL/Rocky/Alma 8+, Amazon Linux 2023 |
+| `linux-arm64` | `cpu` | glibc 2.28 or later, same distributions (Graviton, ARM servers, boards) |
+
+Not supported: glibc older than 2.28 (CentOS 7, Amazon Linux 2) and musl (Alpine). Every CPU package is run by the CI on Ubuntu 20.04, 22.04,
+24.04, Debian 11, 12, Rocky Linux 8, 9 and Amazon Linux 2023, on x86-64 and arm64, before it is released.
 | `linux-x86_64` | `cuda` | 1.2 GB or more; the host provides the NVIDIA driver (525+), CUDA 12 runtime, cuBLAS and cuDNN 9 |
 
 Every release has a `manifest.json` (versions, platforms, flavours, sizes, SHA-256 of each package, the lowest and highest protocol contract it
@@ -31,11 +34,15 @@ CamOS finds the worker in `camos.ai.workerRoot/<platform>/<flavour>/camos_worker
 
 ## Build
 
+Release packages are built by the CI ([.github/workflows/build.yml](.github/workflows/build.yml)): `ci/build.sh` in a `manylinux_2_28`
+container of each architecture (glibc 2.28, a python-build-standalone Python), then `ci/smoke-test.sh` runs the executable on every
+distribution of the test matrix. The same build by hand, with Docker:
+
 ```
-ARCH=amd64 OUT_DIR=./release-x86 bash build-release.sh      # x86-64, needs root, debootstrap, network
-ARCH=arm64 OUT_DIR=./release-arm64 bash build-release.sh    # arm64 under qemu-user-static (about 15 minutes)
-ORT_PKG=onnxruntime-gpu python/freeze.sh                    # CUDA flavour, on a machine with the same glibc base
+docker run --rm -v "$PWD:/src" -w /src quay.io/pypa/manylinux_2_28_x86_64 bash ci/build.sh     # or manylinux_2_28_aarch64
 ```
 
-`TEST_MODELS=<folder of .onnx models>` runs the model tests inside the build. A failing test fails the build.
+Older ways, kept for local work: `build-release.sh` (an Ubuntu chroot by debootstrap, `UBUNTU=jammy` or `focal`; the package then needs the
+glibc of that Ubuntu) and `ORT_PKG=onnxruntime-gpu python/freeze.sh` for the CUDA flavour. `TEST_MODELS=<folder of .onnx models>` runs the
+model tests inside `build-release.sh`.
 The numpy and OpenCV versions are pinned in `python/freeze.sh`: the OCR results depend on them.

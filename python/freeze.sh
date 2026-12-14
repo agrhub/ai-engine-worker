@@ -2,7 +2,7 @@
 # Freezes the Python worker with its libraries into one executable, so a host needs no Python installed (the CPU flavour).
 #   OUT_DIR   where camos_worker_py is written (default ./dist)
 # needs python3 with venv and pip, and network for the wheels (numpy, onnxruntime, opencv-python-headless, pyinstaller).
-# The executable carries the Python of the machine that built it: build on the oldest glibc you support (build-release.sh does it in an Ubuntu 22.04 chroot).
+# The executable carries the Python of the machine that built it: build on the oldest glibc you support (ci/build.sh does it in manylinux_2_28, glibc 2.28).
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"
 OUT_DIR="${OUT_DIR:-$here/dist}"
@@ -11,7 +11,8 @@ trap 'rm -rf "$work"' EXIT
 python3 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 # ORT_PKG: onnxruntime (cpu flavour) or onnxruntime-gpu (cuda flavour; the CUDA runtime and cuDNN stay on the host)
-pip install -q --disable-pip-version-check numpy==1.26.4 "${ORT_PKG:-onnxruntime}" opencv-python-headless==4.11.0.86 pyinstaller
+# NUMPY_PIN / ORT_PIN: versions; Python 3.8 (Ubuntu 20.04, glibc 2.31) needs numpy 1.24.4 and onnxruntime 1.19.2 at most
+pip install -q --disable-pip-version-check "numpy==${NUMPY_PIN:-1.26.4}" "${ORT_PKG:-onnxruntime}${ORT_PIN:+==$ORT_PIN}" opencv-python-headless==4.11.0.86 pyinstaller
 cd "$work"
 pyinstaller --onefile --name camos_worker_py --log-level WARN --distpath "$work/dist" --workpath "$work/build" --specpath "$work" "$here/camos_worker.py"
 mkdir -p "$OUT_DIR"

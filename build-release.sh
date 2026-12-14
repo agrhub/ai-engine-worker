@@ -16,6 +16,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 [ "$(id -u)" = 0 ] || { echo "run as root (chroot and mount)" >&2; exit 1; }
 UBUNTU="${UBUNTU:-jammy}"
 ARCH="${ARCH:-arm64}"
+# focal has Python 3.8: the newest numpy and ONNX Runtime wheels for it
+if [ "$UBUNTU" = focal ]; then NUMPY_PIN="${NUMPY_PIN:-1.24.4}"; ORT_PIN="${ORT_PIN:-1.19.2}"; else NUMPY_PIN="${NUMPY_PIN:-1.26.4}"; ORT_PIN="${ORT_PIN:-}"; fi
 if [ "$ARCH" = arm64 ]; then MIRROR=http://ports.ubuntu.com/ubuntu-ports; else MIRROR=http://archive.ubuntu.com/ubuntu; fi
 ROOT="${ROOT:-/var/tmp/ai-engine-worker-root}"
 OUT_DIR="$(mkdir -p "${OUT_DIR:-$here/package-arm64}" && cd "${OUT_DIR:-$here/package-arm64}" && pwd)"
@@ -51,13 +53,13 @@ mount -t proc proc "$ROOT/proc"; mounts+=("$ROOT/proc")
 mount -t sysfs sysfs "$ROOT/sys"; mounts+=("$ROOT/sys")
 
 # 3. the frozen Python worker
-chroot "$ROOT" env OUT_DIR=/mnt/out bash /mnt/src/python/freeze.sh
+chroot "$ROOT" env OUT_DIR=/mnt/out NUMPY_PIN="$NUMPY_PIN" ORT_PIN="$ORT_PIN" bash /mnt/src/python/freeze.sh
 
 # 4. the worker's own tests on arm64 (numpy, onnxruntime, opencv from the aarch64 wheels), on the models CamOS ships
 if [ -n "${TEST_MODELS:-}" ]; then
   mkdir -p "$ROOT/mnt/models"
   mount --bind "$TEST_MODELS" "$ROOT/mnt/models"; mounts+=("$ROOT/mnt/models")
-  chroot "$ROOT" bash -c 'set -e; python3 -m venv /tmp/t; . /tmp/t/bin/activate; pip install -q numpy==1.26.4 onnxruntime opencv-python-headless==4.11.0.86   # the pins of python/freeze.sh: the OCR lines depend on the OpenCV version
+  chroot "$ROOT" env NUMPY_PIN="$NUMPY_PIN" ORT_PIN="$ORT_PIN" bash -c 'set -e; python3 -m venv /tmp/t; . /tmp/t/bin/activate; pip install -q "numpy==$NUMPY_PIN" "onnxruntime${ORT_PIN:+==$ORT_PIN}" opencv-python-headless==4.11.0.86   # the pins of python/freeze.sh: the OCR lines depend on the OpenCV version
     cd /mnt/src/python; CAMOS_MODELS_DIR=/mnt/models python -m unittest -v test_camos_models test_onnx_backend; rm -rf /tmp/t'
 fi
 

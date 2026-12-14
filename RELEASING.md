@@ -31,7 +31,7 @@ The folder inside the archive is the layout a host expects: `<workerRoot>/<platf
       "file": "ai-engine-worker-0.1.0-linux-x86_64-cpu.tar.gz",
       "size": 80000000,
       "sha256": "<hex>",
-      "glibc": "2.35",
+      "glibc": "2.28",
       "needs": []
     }
   ]
@@ -56,7 +56,9 @@ openssl pkeyutl -verify -rawin -pubin -inkey release-signing.pub -in manifest.js
 
 ## Steps
 
-1. Build each package (see README), run the worker tests (`TEST_MODELS`), pack the archives.
-2. Write `manifest.json`, sign it, check the signature with the public key.
+1. Set `VERSION`, push, and wait for the `build` workflow: it builds both CPU packages on glibc 2.28 and runs them on every distribution of
+   the test matrix. Release only a run where every job passed. Take its archives with `gh run download <run id> -n worker-x86_64 -n worker-aarch64`;
+   `glibc.txt` in each artifact is the glibc of the build (the `glibc` of the manifest).
+2. Write `manifest.json`, sign it on the maintainer's machine (the private key is never given to the CI), check the signature with the public key.
 3. `gh release create v<VERSION> <assets...> --title "Worker <VERSION>" --notes-file <notes>`.
 4. Download the assets of the release again and check every SHA-256 against the manifest.
