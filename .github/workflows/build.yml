@@ -1,0 +1,68 @@
+# Builds the CPU worker for x86-64 and arm64 on glibc 2.28 (manylinux_2_28), then runs the executable on a set of distributions of both
+# architectures. A package is released only when every cell of the test matrix passes. Signing is not done here: the release signing key
+# never leaves the maintainer's machine (see RELEASING.md).
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, unit tests, smoke test on the build machine
+        run: bash ci/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: worker-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/glibc.txt
+            dist/linux-*/
+            dist/smoke/
+          if-no-files-found: error
+
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        image:
+          - ubuntu:20.04
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - debian:11
+          - debian:12
+          - rockylinux:8
+          - rockylinux:9
+          - amazonlinux:2023
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: worker-${{ matrix.arch }}
+          path: dist
+      - name: Run the executable on ${{ matrix.image }}
+        shell: bash
+        run: |
+          bin="$(ls dist/linux-*/cpu/camos_worker_py)"
+          bash dist/smoke/smoke-test.sh "$bin" dist/smoke
