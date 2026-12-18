@@ -653,13 +653,93 @@ class OpenVocabBackend(object):
                              pixel_values=px.to(self.dev))
             return torch.sigmoid(out.logits[0]).float().cpu().numpy(), out.pred_boxes[0].float().cpu().numpy()
 
-    def infer(self, frame):
-        img = self._image(frame)
+    # ---- tiles (SAHI-like): small far-away objects get more pixels when the frame is cut into overlapping tiles
+    def _tile_rects(self, w0, h0, n, overlap=0.2):
+        """n x n tiles of a w0 x h0 frame, each overlapping its neighbours by `overlap` of a tile: [(x, y, w, h)] in pixels"""
+        n = max(1, int(n))
+        tw, th = w0 / (n - (n - 1) * overlap), h0 / (n - (n - 1) * overlap)
+        step_x, step_y = (w0 - tw) / (n - 1) if n > 1 else 0, (h0 - th) / (n - 1) if n > 1 else 0
+        return [(int(round(i * step_x)), int(round(j * step_y)), int(round(tw)), int(round(th))) for j in range(n) for i in range(n)]
+
+    def _found_text(self, img, tiles=1):
+        """[(classId, score, [x1, y1, x2, y2] fractions of img, query)] for the text queries, on the whole image or on n x n tiles (+ the whole)"""
+        np = self.np
         h0, w0 = img.shape[:2]
         scores, boxes = self._predict(img)
-        found = merge_queries(scores, unpad_boxes(boxes, w0, h0), self.class_of, self.conf, self.iou, self.max_det)
+        found = merge_queries(scores, unpad_boxes(boxes, w0, h0), self.class_of, self.conf, self.iou, 10 ** 6)
+        if tiles and tiles > 1:
+            for (x, y, w, h) in self._tile_rects(w0, h0, tiles):
+                sc, bx = self._predict(img[y:y + h, x:x + w])
+                for c, s, (x1, y1, x2, y2), q in merge_queries(sc, unpad_boxes(bx, w, h), self.class_of, self.conf, self.iou, 10 ** 6):
+                    found.append((c, s, [(x + x1 * w) / w0, (y + y1 * h) / h0, (x + x2 * w) / w0, (y + y2 * h) / h0], q))
+            found = self._nms_groups(found)
+        found.sort(key=lambda d: -d[1])
+        return found[:self.max_det]
+
+    def _nms_groups(self, found):
+        """per-class NMS over the boxes of several tiles (negative queries: each its own group, as in merge_queries)"""
+        np = self.np
+        out, groups = [], {}
+        for d in found:
+            groups.setdefault((d[0], d[3]) if d[0] < 0 else (d[0], -1), []).append(d)
+        for g in groups.values():
+            b = np.array([d[2] for d in g], dtype=np.float64)
+            s = np.array([d[1] for d in g], dtype=np.float64)
+            out += [g[i] for i in nms(b, s, self.iou)]
+        return out
+
+    def _similar(self, img, exemplars, threshold):
+        """OWLv2 image-guided detection: the example boxes ([x, y, w, h] fractions of the frame) are cut out as query images and every box of the
+        frame is scored against them (the best of the examples): [(score, [x1, y1, x2, y2])], best first, per-box NMS"""
+        np, torch = self.np, self.torch
+        h0, w0 = img.shape[:2]
+        rgb = np.ascontiguousarray(img[:, :, ::-1])
+        target = self.processor(images=rgb, return_tensors="pt")["pixel_values"].to(self.dev)
+        best_s, best_b = [], []
+        for (ex, ey, ew, eh) in exemplars:
+            x1, y1 = max(0, int(ex * w0)), max(0, int(ey * h0))
+            x2, y2 = min(w0, max(x1 + 2, int((ex + ew) * w0))), min(h0, max(y1 + 2, int((ey + eh) * h0)))
+            crop = rgb[y1:y2, x1:x2]
+            if crop.shape[0] < 2 or crop.shape[1] < 2:
+                continue
+            q = self.processor(images=crop, return_tensors="pt")["pixel_values"].to(self.dev)
+            with torch.inference_mode():
+                out = self.model.image_guided_detection(pixel_values=target, query_pixel_values=q)
+            sc = torch.sigmoid(out.logits[0]).float().cpu().numpy().reshape(-1)
+            bx = out.target_pred_boxes[0].float().cpu().numpy()
+            best_s.append(sc)
+            best_b.append(unpad_boxes(bx, w0, h0))
+        if not best_s:
+            return []
+        scores = np.concatenate(best_s)
+        boxes = np.concatenate(best_b, 0)
+        keep = np.nonzero(scores >= threshold)[0]
+        if not len(keep):
+            return []
+        b, s = boxes[keep], scores[keep]
+        return [(float(s[i]), b[i].tolist()) for i in nms(b, s, self.iou)]
+
+    def infer(self, frame, extra=None):
+        """extra (optional, per call): {"tiles": n} cuts the frame into n x n tiles; {"exemplars": [[x, y, w, h]...], "threshold": 0.3, "classId": 0,
+        "label": "name"} answers the boxes that look like the examples (image-guided) instead of the text queries"""
+        extra = extra or {}
+        img = self._image(frame)
+        h0, w0 = img.shape[:2]
         out = []
-        for c, sc, (x1, y1, x2, y2), qi in found:
+        ex = extra.get("exemplars")
+        if ex:
+            if not isinstance(ex, list) or not all(isinstance(e, list) and len(e) == 4 and all(isinstance(v, (int, float)) for v in e) for e in ex):
+                raise WorkerError("BAD_REQUEST", "exemplars is a list of [x, y, w, h] fractions of the frame")
+            cid, label = int(extra.get("classId", 0)), str(extra.get("label", "similar"))
+            for sc, (x1, y1, x2, y2) in self._similar(img, ex, float(extra.get("threshold", 0.3)))[:self.max_det]:
+                if x2 > x1 and y2 > y1:
+                    out.append({"label": label, "classId": cid, "confidence": round(sc, 4),
+                                "box": [round(x1, 5), round(y1, 5), round(x2 - x1, 5), round(y2 - y1, 5)]})
+            return out
+        tiles = int(extra.get("tiles", 1) or 1)
+        if tiles < 1 or tiles > 4:
+            raise WorkerError("BAD_REQUEST", "tiles is 1 to 4")
+        for c, sc, (x1, y1, x2, y2), qi in self._found_text(img, tiles):
             if x2 <= x1 or y2 <= y1:
                 continue
             out.append({"label": self.queries[qi] if c < 0 else self.names[c] if c < len(self.names) else str(c), "classId": int(c), "confidence": round(float(sc), 4),
@@ -747,7 +827,16 @@ class Worker(object):
             raise WorkerError("BAD_FRAME", "a frame is {format: jpeg | bgr24 | rgb24 | gray8, width, height, path | b64}")
         data = frame_bytes(frame)
         t0 = time.time()
-        found = m.infer({"format": frame["format"], "width": frame.get("width"), "height": frame.get("height"), "data": data})
+        fr = {"format": frame["format"], "width": frame.get("width"), "height": frame.get("height"), "data": data}
+        extra = req.get("extra")
+        if extra is not None:
+            if not isinstance(extra, dict):
+                raise WorkerError("BAD_REQUEST", "extra is a JSON object")
+            if not hasattr(m, "_found_text"):
+                raise WorkerError("BAD_REQUEST", "the %s backend takes no extra (tiles, exemplars)" % getattr(m, "name", "?"))
+            found = m.infer(fr, extra)
+        else:
+            found = m.infer(fr)
         ms = (time.time() - t0) * 1000.0
         self.frames += 1
         self.total_ms += ms
