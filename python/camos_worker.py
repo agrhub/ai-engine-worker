@@ -532,6 +532,7 @@ class OcrBackend(object):
 # ---------------------------------------------------------------------------------------------------------------------------------------
 
 OWLV2_DEFAULT = "google/owlv2-base-patch16-ensemble"
+SIMILAR_MAX = 30   # the most boxes one image-guided search answers
 
 
 def _int_list(v, what):
@@ -717,7 +718,10 @@ class OpenVocabBackend(object):
         if not len(keep):
             return []
         b, s = boxes[keep], scores[keep]
-        return [(float(s[i]), b[i].tolist()) for i in nms(b, s, self.iou)]
+        found = [(float(s[i]), b[i].tolist()) for i in nms(b, s, 0.3)]
+        # image-guided scores are not calibrated like the text ones: next to the best match (the example itself scores about 1) a weak one is noise
+        floor = max(threshold, 0.5 * found[0][0]) if found else threshold
+        return [d for d in found if d[0] >= floor][:SIMILAR_MAX]
 
     def infer(self, frame, extra=None):
         """extra (optional, per call): {"tiles": n} cuts the frame into n x n tiles; {"exemplars": [[x, y, w, h]...], "threshold": 0.3, "classId": 0,
