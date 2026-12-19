@@ -522,6 +522,151 @@ class OcrBackend(object):
         return out
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# openvocab backend: open-vocabulary detection with OWLv2 (Apache-2.0, Hugging Face transformers, torch). The text prompts are the model's
+# classes: "a person wearing a helmet". Needs torch, transformers, numpy and opencv; without them it is not in `backends`.
+# load options: queries (the prompts), classOf (the project class of each query), classes (class names), conf (0.2), iou (per-class NMS, 0.5),
+# a classOf of -1 marks a NEGATIVE query: still run, answered with classId -1 and label = the query text (the host drops positives under it);
+# threads (torch, 4), maxDetections (100), model (HF id, default OWLV2_DEFAULT; `path` of the load, a local HF directory, wins), template (wraps
+# each query: "a photo of {}"; the queries are used verbatim without it).
+# ---------------------------------------------------------------------------------------------------------------------------------------
+
+OWLV2_DEFAULT = "google/owlv2-base-patch16-ensemble"
+
+
+def _int_list(v, what):
+    if not isinstance(v, list):
+        raise WorkerError("BAD_MODEL", "%s is a list" % what)
+    out = []
+    for x in v:
+        if isinstance(x, bool) or not isinstance(x, int) or x < -1:
+            raise WorkerError("BAD_MODEL", "%s holds class indexes (integers, 0 or more; -1 for a negative query)" % what)
+        out.append(x)
+    return out
+
+
+def parse_openvocab_options(options):
+    """the validated options of the openvocab backend: queries, classOf, classes, conf, iou, threads, maxDetections, model, template"""
+    q = options.get("queries")
+    if not isinstance(q, list) or not q or not all(isinstance(x, str) and x.strip() for x in q):
+        raise WorkerError("BAD_MODEL", "the openvocab backend needs options.queries: a list of text prompts")
+    queries = [x.strip() for x in q]
+    class_of = options.get("classOf")
+    class_of = list(range(len(queries))) if class_of is None else _int_list(class_of, "classOf")
+    if len(class_of) != len(queries):
+        raise WorkerError("BAD_MODEL", "classOf has %d entries, queries %d" % (len(class_of), len(queries)))
+    classes = options.get("classes")
+    if classes is None:
+        classes = list(queries) if class_of == list(range(len(queries))) else [str(i) for i in range(max(class_of) + 1)]
+    if not isinstance(classes, list) or not all(isinstance(x, str) for x in classes):
+        raise WorkerError("BAD_MODEL", "classes is a list of names")
+    if max(class_of) >= len(classes):
+        raise WorkerError("BAD_MODEL", "classOf points at class %d, classes has %d names" % (max(class_of), len(classes)))
+    try:
+        conf, iou = float(options.get("conf", 0.2)), float(options.get("iou", 0.5))
+        threads, max_det = int(options.get("threads", 4)), int(options.get("maxDetections", 100))
+    except (TypeError, ValueError):
+        raise WorkerError("BAD_MODEL", "conf, iou, threads and maxDetections are numbers")
+    template = options.get("template")
+    if template is not None and (not isinstance(template, str) or "{}" not in template):
+        raise WorkerError("BAD_MODEL", "template is a string with {} where the query goes")
+    return {"queries": queries, "classOf": class_of, "classes": classes, "conf": conf, "iou": iou, "threads": max(1, threads),
+            "maxDetections": max(1, max_det), "model": options.get("model") or OWLV2_DEFAULT, "template": template}
+
+
+def unpad_boxes(boxes, w0, h0):
+    """OWLv2 boxes (cx, cy, w, h as fractions of the SQUARE the model saw: the frame padded at the right and bottom up to max(w, h)) as
+    [x1, y1, x2, y2] fractions of the real frame, clipped to it"""
+    import numpy as np
+    side = float(max(w0, h0))
+    b = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+    x1, y1 = (b[:, 0] - b[:, 2] / 2) * side / w0, (b[:, 1] - b[:, 3] / 2) * side / h0
+    x2, y2 = (b[:, 0] + b[:, 2] / 2) * side / w0, (b[:, 1] + b[:, 3] / 2) * side / h0
+    return np.clip(np.stack([x1, y1, x2, y2], 1), 0.0, 1.0)
+
+
+def merge_queries(scores, boxes, class_of, conf, iou, max_det):
+    """scores [N, Q] (probabilities), boxes [N, 4] (x1, y1, x2, y2): one score per class and box (the best of the class's queries), the
+    boxes under conf dropped, NMS inside each class, best first: [(classId, score, [x1, y1, x2, y2], query)]. A query whose class is -1 is
+    negative: each is its own group, answered with classId -1 and its own index as `query` (for a class, `query` is its best query)."""
+    import numpy as np
+    scores = np.asarray(scores, dtype=np.float64)
+    boxes = np.asarray(boxes, dtype=np.float64)
+    found = []
+    groups = [(c, [i for i, k in enumerate(class_of) if k == c]) for c in sorted(set(class_of)) if c >= 0]
+    groups += [(-1, [i]) for i, k in enumerate(class_of) if k < 0]
+    for c, cols in groups:
+        s = scores[:, cols].max(1)
+        m = np.nonzero(s >= conf)[0]
+        if not len(m):
+            continue
+        b, sc = boxes[m], s[m]
+        for i in nms(b, sc, iou):
+            found.append((c, float(sc[i]), b[i].tolist(), cols[int(scores[m[i]][cols].argmax())]))
+    found.sort(key=lambda d: -d[1])
+    return found[:max_det]
+
+
+class OpenVocabBackend(object):
+    name = "openvocab"
+
+    def __init__(self, options):
+        import numpy as np
+        import cv2
+        import torch
+        self.np, self.cv2, self.torch = np, cv2, torch
+        o = parse_openvocab_options(options)
+        self.queries, self.class_of, self.names = o["queries"], o["classOf"], o["classes"]
+        self.conf, self.iou, self.max_det, self.template = o["conf"], o["iou"], o["maxDetections"], o["template"]
+        self.decoder = "owlv2"
+        self.device = options.get("device", "cpu")
+        d = (self.device or "cpu").lower()
+        if d != "cpu" and not (d == "cuda" or d.startswith("cuda:")):
+            raise WorkerError("NO_DEVICE", "the openvocab backend runs on cpu or cuda[:N], not %s" % self.device)
+        if d.startswith("cuda") and not torch.cuda.is_available():
+            raise WorkerError("NO_DEVICE", "torch has no CUDA here")
+        source = options.get("path") or o["model"]
+        if options.get("path") and not os.path.isdir(options["path"]):
+            raise WorkerError("BAD_MODEL", "the model directory %s does not exist" % options["path"])
+        torch.set_num_threads(o["threads"])
+        try:
+            from transformers import Owlv2Processor, Owlv2ForObjectDetection
+            self.processor = Owlv2Processor.from_pretrained(source)
+            self.model = Owlv2ForObjectDetection.from_pretrained(source).to(d).eval()
+        except Exception as e:
+            raise WorkerError("BAD_MODEL", "cannot load the model %s: %s" % (source, str(e)[:300]))
+        self.dev = d
+        prompts = [self.template.format(q) for q in self.queries] if self.template else self.queries
+        self.inputs_text = self.processor(text=[prompts], return_tensors="pt")   # tokenised once
+        self._predict(np.full((64, 64, 3), 114, np.uint8))   # warm: the model is ready when load answers
+
+    def _image(self, frame):
+        return OnnxBackend._image(self, frame)
+
+    def _predict(self, img):
+        """(scores [N, Q] probabilities, boxes [N, 4] cx, cy, w, h as fractions of the padded square) of a BGR image"""
+        torch = self.torch
+        rgb = self.np.ascontiguousarray(img[:, :, ::-1])
+        px = self.processor(images=rgb, return_tensors="pt")["pixel_values"]
+        with torch.inference_mode():
+            out = self.model(input_ids=self.inputs_text["input_ids"].to(self.dev), attention_mask=self.inputs_text["attention_mask"].to(self.dev),
+                             pixel_values=px.to(self.dev))
+            return torch.sigmoid(out.logits[0]).float().cpu().numpy(), out.pred_boxes[0].float().cpu().numpy()
+
+    def infer(self, frame):
+        img = self._image(frame)
+        h0, w0 = img.shape[:2]
+        scores, boxes = self._predict(img)
+        found = merge_queries(scores, unpad_boxes(boxes, w0, h0), self.class_of, self.conf, self.iou, self.max_det)
+        out = []
+        for c, sc, (x1, y1, x2, y2), qi in found:
+            if x2 <= x1 or y2 <= y1:
+                continue
+            out.append({"label": self.queries[qi] if c < 0 else self.names[c] if c < len(self.names) else str(c), "classId": int(c), "confidence": round(float(sc), 4),
+                        "box": [round(x1, 5), round(y1, 5), round(x2 - x1, 5), round(y2 - y1, 5)]})
+        return out
+
+
 try:
     import numpy  # noqa: F401
     import cv2  # noqa: F401
@@ -530,6 +675,16 @@ try:
     BACKENDS["ocr"] = OcrBackend
 except ImportError as _e:
     log("no onnx backend: %s" % _e)
+
+try:
+    # found, not imported: importing torch takes seconds and `hello` must answer at once; a broken install is NO_BACKEND at load
+    import importlib.util
+    if all(importlib.util.find_spec(_m) is not None for _m in ("numpy", "cv2", "torch", "transformers")):
+        BACKENDS["openvocab"] = OpenVocabBackend
+    else:
+        log("no openvocab backend: torch, transformers, numpy and opencv are needed")
+except (ImportError, ValueError) as _e:
+    log("no openvocab backend: %s" % _e)
 
 
 def _has(provider):
@@ -567,7 +722,10 @@ class Worker(object):
         options = dict(options, device=req.get("device", "cpu"))
         if "path" in req:
             options = dict(options, path=req["path"])
-        backend_obj = cls(options)
+        try:
+            backend_obj = cls(options)
+        except ImportError as e:   # the packages are there but do not import
+            raise WorkerError("NO_BACKEND", "the %s backend cannot load its libraries: %s" % (backend, e))
         self.models[name] = backend_obj
         out = {"model": name, "backend": backend, "device": req.get("device", "cpu")}
         if hasattr(backend_obj, "opset"):   # what the host may want to know about the model it loaded
