@@ -105,6 +105,26 @@ lines the recognition is less sure of. Lines are ordered by rows, then left to r
 Verified against the benchmark detections of CamOS/docs/bench for YOLO11n 640 and RT-DETR-R18 (same objects, IoU above 0.9), and on the Intel
 iGPU through DirectML.
 
+`openvocab` (Python worker, needs torch, transformers, numpy and opencv; absent from `backends` otherwise): open-vocabulary detection with OWLv2
+(Apache-2.0, `google/owlv2-base-patch16-ensemble`), where the text prompts are the classes. `load` takes `device` `cpu` or `cuda[:N]`, an optional
+`path` (a local Hugging Face model directory; without it `options.model`, itself a hub id or a local directory, default the id above, fetched into the
+Hugging Face cache) and `options`: `queries` (the prompts, used verbatim; required), `classOf` (one project class index per query, default
+0..n-1; **-1 marks a negative query**: it is run like the others and answered with `classId` -1 and `label` = the query text, one group per negative
+query, so the host can drop positives that overlap a stronger negative), `classes` (class names: the `label` of a detection is `classes[classId]`,
+default the query text), `conf` (0.2), `iou` (per-class NMS, 0.5), `threads` (torch threads, 4), `maxDetections` (100), `template` (wraps every
+query, e.g. `a photo of {}`; unused by default). Queries of one class are merged: the best score per box, then NMS inside the class; the answer is
+sorted by confidence. Boxes are fractions of the original frame (OWLv2 pads the frame to a square at the right and bottom; the worker maps the boxes
+back with the padded side and clips them to the frame). The model is ready when `load` answers (it takes several seconds, longer on the first
+download); `BAD_MODEL` says why when it cannot be loaded (for example offline), `NO_BACKEND` when torch or transformers are missing. The cost is
+fixed by the model's 960x960 input, not by the frame: about 4.5 to 5 s per frame on 4 CPU cores.
+
+`infer` of an `openvocab` model takes an optional `extra` object (any other backend answers `BAD_REQUEST`): `{"tiles": n}` (1 to 4) cuts the frame into
+n x n tiles that overlap by 20% and runs the text queries on each tile and on the whole frame, then per-class NMS over all of them (the
+SAHI-like mode for small far-away objects; it costs 1 + n*n model runs); `{"exemplars": [[x, y, w, h], ...], "threshold": 0.3, "classId": 0,
+"label": "name"}` is the image-guided search: the example boxes (fractions of the frame) are cut out and used as the query images of OWLv2's
+`image_guided_detection`, every box of the frame is scored against the best example, and the boxes at or above `threshold` come back (NMS, best
+first) with the given `classId` and `label`; the text queries are not used then.
+
 OpenVINO, TensorRT and the DirectML flavours are added with the same `load` and `infer` fields and are covered by the same contract tests plus their own accuracy tests against the CPU result. (A C++ worker spoke this protocol too, with the `null` and `onnx` backends: it was no faster than the Python one and was removed; the protocol does not depend on the language.)
 
 ## Contract tests
