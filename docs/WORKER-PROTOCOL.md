@@ -118,6 +118,13 @@ back with the padded side and clips them to the frame). The model is ready when 
 download); `BAD_MODEL` says why when it cannot be loaded (for example offline), `NO_BACKEND` when torch or transformers are missing. The cost is
 fixed by the model's 960x960 input, not by the frame: about 4.5 to 5 s per frame on 4 CPU cores.
 
+`infer` of an `openvocab` model takes an optional `extra` object (any other backend answers `BAD_REQUEST`): `{"tiles": n}` (1 to 4) cuts the frame into
+n x n tiles that overlap by 20% and runs the text queries on each tile and on the whole frame, then per-class NMS over all of them (the
+SAHI-like mode for small far-away objects; it costs 1 + n*n model runs); `{"exemplars": [[x, y, w, h], ...], "threshold": 0.3, "classId": 0,
+"label": "name"}` is the image-guided search: the example boxes (fractions of the frame) are cut out and used as the query images of OWLv2's
+`image_guided_detection`, every box of the frame is scored against the best example, and the boxes at or above `threshold` come back (NMS, best
+first) with the given `classId` and `label`; the text queries are not used then.
+
 OpenVINO, TensorRT and the DirectML flavours are added with the same `load` and `infer` fields and are covered by the same contract tests plus their own accuracy tests against the CPU result. (A C++ worker spoke this protocol too, with the `null` and `onnx` backends: it was no faster than the Python one and was removed; the protocol does not depend on the language.)
 
 ## Contract tests

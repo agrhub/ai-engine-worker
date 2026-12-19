@@ -132,6 +132,68 @@ class InferTest(unittest.TestCase):
         self.assertEqual([], f.infer(200, 100))
 
 
+@unittest.skipIf(np is None, "no numpy")
+class TilesAndExtraTest(unittest.TestCase):
+
+    def _backend(self, predict, **kw):
+        b = Fake([[0]], [[0, 0, 0, 0]], **kw).b
+        b._predict = predict
+        b.processor = None
+        return b
+
+    def test_tile_rects_cover_the_frame_with_overlap(self):
+        b = self._backend(lambda img: None)
+        r = b._tile_rects(1000, 500, 2)
+        self.assertEqual(4, len(r))
+        self.assertEqual((0, 0), r[0][:2])
+        x, y, w, h = r[3]
+        self.assertLessEqual(abs(x + w - 1000), 1)
+        self.assertLessEqual(abs(y + h - 500), 1)
+        self.assertGreater(r[0][0] + r[0][2], r[1][0])   # the tiles overlap
+        self.assertEqual([(0, 0, 640, 480)], b._tile_rects(640, 480, 1))
+
+    def test_a_small_object_found_only_in_a_tile_is_mapped_back_to_the_frame(self):
+        calls = []
+
+        def predict(img):
+            calls.append(img.shape[:2])
+            h, w = img.shape[:2]
+            # an object only the bottom-right tile of a 2x2 split sees: the centre of that tile
+            if w < 800 and img[-1, -1, 0] == 7:   # a tile (not the whole frame) whose last pixel is the marked one
+                return np.array([[0.9, 0, 0]]), np.array([[0.5 * (w / max(w, h)), 0.5 * (h / max(w, h)), 0.1, 0.1]])
+            return np.array([[0.0, 0, 0]]), np.array([[0.5, 0.5, 0.1, 0.1]])
+
+        b = self._backend(predict, classes=["a", "b", "c"], conf=0.2)
+        img = np.zeros((400, 800, 3), np.uint8)
+        img[300:, 600:] = 7   # only the last pixel of the bottom-right tile is marked
+        found = b._found_text(img, 1)
+        self.assertEqual([], found)
+        found = b._found_text(img, 2)
+        self.assertTrue(len(found) >= 1)
+        c, s, (x1, y1, x2, y2), q = found[0]
+        self.assertAlmostEqual(0.9, s)
+        self.assertTrue(0.5 < (x1 + x2) / 2 < 1.0 and 0.5 < (y1 + y2) / 2 < 1.0, (x1, y1, x2, y2))
+        self.assertEqual(1 + 1 + 4, len(calls))   # the whole frame (1x1 call, then again with tiles), plus 4 tiles
+
+    def test_tiles_are_validated_and_exemplars_too(self):
+        f = Fake([[0.9, 0, 0]], [[0.5, 0.5, 0.2, 0.2]])
+        with self.assertRaises(cw.WorkerError) as c:
+            f.b.infer({"img": np.zeros((100, 200, 3), np.uint8)}, {"tiles": 9})
+        self.assertEqual("BAD_REQUEST", c.exception.code)
+        with self.assertRaises(cw.WorkerError) as c:
+            f.b.infer({"img": np.zeros((100, 200, 3), np.uint8)}, {"exemplars": [[0, 0, 1]]})
+        self.assertEqual("BAD_REQUEST", c.exception.code)
+
+    def test_extra_is_refused_by_backends_that_do_not_take_it(self):
+        w = cw.Worker()
+        w.models["n"] = cw.BACKENDS["onnx"].__new__(cw.BACKENDS["onnx"]) if "onnx" in cw.BACKENDS else object()
+        ans = w.handle({"op": "infer", "model": "n", "frame": {"format": "bgr24", "width": 1, "height": 1, "b64": "AAAA"}, "extra": {"tiles": 2}})
+        self.assertFalse(ans["ok"])
+        self.assertEqual("BAD_REQUEST", ans["error"])
+        ans = w.handle({"op": "infer", "model": "n", "frame": {"format": "bgr24", "width": 1, "height": 1, "b64": "AAAA"}, "extra": 5})
+        self.assertEqual("BAD_REQUEST", ans["error"])
+
+
 def _model_source():
     d = os.environ.get("CAMOS_OWLV2_DIR")
     return {"path": d} if d else {"model": cw.OWLV2_DEFAULT}
@@ -157,6 +219,22 @@ class OpenVocabIntegrationTest(unittest.TestCase):
         x, y, w, h = reds[0]["box"]
         self.assertAlmostEqual(300 / 400.0, x + w / 2, delta=0.08)
         self.assertAlmostEqual(170 / 240.0, y + h / 2, delta=0.08)
+
+    def test_finds_similar_objects_from_one_example_and_with_tiles(self):
+        import cv2
+        img = np.full((300, 600, 3), 190, np.uint8)
+        for x in (60, 260, 440):
+            cv2.circle(img, (x, 150), 40, (200, 40, 40), -1)   # three blue discs (BGR)
+        cv2.rectangle(img, (500, 40), (560, 100), (30, 160, 30), -1)   # a green square, not like the discs
+        ex = [[(60 - 40) / 600.0, (150 - 40) / 300.0, 80 / 600.0, 80 / 300.0]]
+        data = {"format": "bgr24", "width": 600, "height": 300, "data": img.tobytes()}
+        found = self.b.infer(data, {"exemplars": ex, "threshold": 0.2, "classId": 0, "label": "disc"})
+        self.assertTrue(found, "no similar object at all")
+        self.assertTrue(all(d["label"] == "disc" for d in found))
+        centres = sorted(round((d["box"][0] + d["box"][2] / 2) * 600) for d in found if d["confidence"] >= 0.2)
+        self.assertTrue(any(abs(c - 260) < 40 for c in centres) or any(abs(c - 440) < 40 for c in centres), centres)
+        tiled = self.b.infer(data, {"tiles": 2})
+        self.assertIsInstance(tiled, list)
 
     def test_through_the_worker_protocol(self):
         import base64
