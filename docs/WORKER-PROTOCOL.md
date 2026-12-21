@@ -143,7 +143,8 @@ into one folder and starts the worker with `CAMOS_WORKER_MODELS=<folder>`. The f
 ```
 
 `load` with `path: "builtin:coco"` loads `<folder>/coco.onnx`; a model of several files (`files`) gets them as options. The `options` of the
-manifest are defaults, the options of the request win.
+manifest are defaults, the options of the request win. The class names of a model travel in its `options.classes`, so a model retrained with
+more or fewer classes is a new pack, not a host change: the host reads the names from the manifest.
 
 ## Contract tests
 

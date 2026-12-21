@@ -27,6 +27,9 @@ def main(src, out):
     models = []
     for m in spec["models"]:
         entry = {k: m[k] for k in ("id", "backend", "about", "options") if k in m}
+        if "classesFrom" in m:   # the class names of a source file (e.g. coco.names) go into the options of the manifest
+            names = [x.strip() for x in open(os.path.join(src, m["classesFrom"]), encoding="utf-8").read().splitlines() if x.strip()]
+            entry["options"] = dict(entry.get("options") or {}, classes=names)
         entry["sha256"] = {}
         if "file" in m:
             files.append((os.path.join(src, m["from"]), m["file"]))
