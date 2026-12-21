@@ -8,6 +8,15 @@ such as CamOS. The host starts one worker per model and device and talks to it i
 - Packages: frozen executables (no Python needed on the host) in the [Releases](../../releases) of this repository
 - Licence: AGPL-3.0, see [LICENSE](LICENSE). Anybody may use, study, change and redistribute it under that licence.
 
+## Backends and tools
+
+- `onnx`: ONNX Runtime (YOLO, RT-DETR, attribute models) on CPU, DirectML or CUDA; `ocr`: PaddleOCR without Paddle.
+- `openvocab`: open-vocabulary detection with OWLv2 (Apache-2.0): the queries are text prompts such as `a person wearing a helmet`. Needs torch and
+  transformers (not in the frozen packages). Options `queries`, `classOf` (-1 = negative query), `classes`, `conf`, `iou`, `threads`,
+  `maxDetections`, `model`, `template`; see [the protocol](docs/WORKER-PROTOCOL.md#backends). About 5 s per frame on 4 CPU cores.
+- [python/camos_trainer.py](python/camos_trainer.py): trains an RT-DETR detector on a YOLO-format dataset (CPU is enough for small datasets) and
+  exports `model.onnx` + `model.json` for the `onnx` backend. See [docs/TRAINER.md](docs/TRAINER.md).
+
 ## Packages
 
 | Platform | Flavour | Notes |

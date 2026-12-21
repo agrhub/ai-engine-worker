@@ -522,6 +522,235 @@ class OcrBackend(object):
         return out
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# openvocab backend: open-vocabulary detection with OWLv2 (Apache-2.0, Hugging Face transformers, torch). The text prompts are the model's
+# classes: "a person wearing a helmet". Needs torch, transformers, numpy and opencv; without them it is not in `backends`.
+# load options: queries (the prompts), classOf (the project class of each query), classes (class names), conf (0.2), iou (per-class NMS, 0.5),
+# a classOf of -1 marks a NEGATIVE query: still run, answered with classId -1 and label = the query text (the host drops positives under it);
+# threads (torch, 4), maxDetections (100), model (HF id, default OWLV2_DEFAULT; `path` of the load, a local HF directory, wins), template (wraps
+# each query: "a photo of {}"; the queries are used verbatim without it).
+# ---------------------------------------------------------------------------------------------------------------------------------------
+
+OWLV2_DEFAULT = "google/owlv2-base-patch16-ensemble"
+SIMILAR_MAX = 30   # the most boxes one image-guided search answers
+
+
+def _int_list(v, what):
+    if not isinstance(v, list):
+        raise WorkerError("BAD_MODEL", "%s is a list" % what)
+    out = []
+    for x in v:
+        if isinstance(x, bool) or not isinstance(x, int) or x < -1:
+            raise WorkerError("BAD_MODEL", "%s holds class indexes (integers, 0 or more; -1 for a negative query)" % what)
+        out.append(x)
+    return out
+
+
+def parse_openvocab_options(options):
+    """the validated options of the openvocab backend: queries, classOf, classes, conf, iou, threads, maxDetections, model, template"""
+    q = options.get("queries")
+    if not isinstance(q, list) or not q or not all(isinstance(x, str) and x.strip() for x in q):
+        raise WorkerError("BAD_MODEL", "the openvocab backend needs options.queries: a list of text prompts")
+    queries = [x.strip() for x in q]
+    class_of = options.get("classOf")
+    class_of = list(range(len(queries))) if class_of is None else _int_list(class_of, "classOf")
+    if len(class_of) != len(queries):
+        raise WorkerError("BAD_MODEL", "classOf has %d entries, queries %d" % (len(class_of), len(queries)))
+    classes = options.get("classes")
+    if classes is None:
+        classes = list(queries) if class_of == list(range(len(queries))) else [str(i) for i in range(max(class_of) + 1)]
+    if not isinstance(classes, list) or not all(isinstance(x, str) for x in classes):
+        raise WorkerError("BAD_MODEL", "classes is a list of names")
+    if max(class_of) >= len(classes):
+        raise WorkerError("BAD_MODEL", "classOf points at class %d, classes has %d names" % (max(class_of), len(classes)))
+    try:
+        conf, iou = float(options.get("conf", 0.2)), float(options.get("iou", 0.5))
+        threads, max_det = int(options.get("threads", 4)), int(options.get("maxDetections", 100))
+    except (TypeError, ValueError):
+        raise WorkerError("BAD_MODEL", "conf, iou, threads and maxDetections are numbers")
+    template = options.get("template")
+    if template is not None and (not isinstance(template, str) or "{}" not in template):
+        raise WorkerError("BAD_MODEL", "template is a string with {} where the query goes")
+    return {"queries": queries, "classOf": class_of, "classes": classes, "conf": conf, "iou": iou, "threads": max(1, threads),
+            "maxDetections": max(1, max_det), "model": options.get("model") or OWLV2_DEFAULT, "template": template}
+
+
+def unpad_boxes(boxes, w0, h0):
+    """OWLv2 boxes (cx, cy, w, h as fractions of the SQUARE the model saw: the frame padded at the right and bottom up to max(w, h)) as
+    [x1, y1, x2, y2] fractions of the real frame, clipped to it"""
+    import numpy as np
+    side = float(max(w0, h0))
+    b = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+    x1, y1 = (b[:, 0] - b[:, 2] / 2) * side / w0, (b[:, 1] - b[:, 3] / 2) * side / h0
+    x2, y2 = (b[:, 0] + b[:, 2] / 2) * side / w0, (b[:, 1] + b[:, 3] / 2) * side / h0
+    return np.clip(np.stack([x1, y1, x2, y2], 1), 0.0, 1.0)
+
+
+def merge_queries(scores, boxes, class_of, conf, iou, max_det):
+    """scores [N, Q] (probabilities), boxes [N, 4] (x1, y1, x2, y2): one score per class and box (the best of the class's queries), the
+    boxes under conf dropped, NMS inside each class, best first: [(classId, score, [x1, y1, x2, y2], query)]. A query whose class is -1 is
+    negative: each is its own group, answered with classId -1 and its own index as `query` (for a class, `query` is its best query)."""
+    import numpy as np
+    scores = np.asarray(scores, dtype=np.float64)
+    boxes = np.asarray(boxes, dtype=np.float64)
+    found = []
+    groups = [(c, [i for i, k in enumerate(class_of) if k == c]) for c in sorted(set(class_of)) if c >= 0]
+    groups += [(-1, [i]) for i, k in enumerate(class_of) if k < 0]
+    for c, cols in groups:
+        s = scores[:, cols].max(1)
+        m = np.nonzero(s >= conf)[0]
+        if not len(m):
+            continue
+        b, sc = boxes[m], s[m]
+        for i in nms(b, sc, iou):
+            found.append((c, float(sc[i]), b[i].tolist(), cols[int(scores[m[i]][cols].argmax())]))
+    found.sort(key=lambda d: -d[1])
+    return found[:max_det]
+
+
+class OpenVocabBackend(object):
+    name = "openvocab"
+
+    def __init__(self, options):
+        import numpy as np
+        import cv2
+        import torch
+        self.np, self.cv2, self.torch = np, cv2, torch
+        o = parse_openvocab_options(options)
+        self.queries, self.class_of, self.names = o["queries"], o["classOf"], o["classes"]
+        self.conf, self.iou, self.max_det, self.template = o["conf"], o["iou"], o["maxDetections"], o["template"]
+        self.decoder = "owlv2"
+        self.device = options.get("device", "cpu")
+        d = (self.device or "cpu").lower()
+        if d != "cpu" and not (d == "cuda" or d.startswith("cuda:")):
+            raise WorkerError("NO_DEVICE", "the openvocab backend runs on cpu or cuda[:N], not %s" % self.device)
+        if d.startswith("cuda") and not torch.cuda.is_available():
+            raise WorkerError("NO_DEVICE", "torch has no CUDA here")
+        source = options.get("path") or o["model"]
+        if options.get("path") and not os.path.isdir(options["path"]):
+            raise WorkerError("BAD_MODEL", "the model directory %s does not exist" % options["path"])
+        torch.set_num_threads(o["threads"])
+        try:
+            from transformers import Owlv2Processor, Owlv2ForObjectDetection
+            self.processor = Owlv2Processor.from_pretrained(source)
+            self.model = Owlv2ForObjectDetection.from_pretrained(source).to(d).eval()
+        except Exception as e:
+            raise WorkerError("BAD_MODEL", "cannot load the model %s: %s" % (source, str(e)[:300]))
+        self.dev = d
+        prompts = [self.template.format(q) for q in self.queries] if self.template else self.queries
+        self.inputs_text = self.processor(text=[prompts], return_tensors="pt")   # tokenised once
+        self._predict(np.full((64, 64, 3), 114, np.uint8))   # warm: the model is ready when load answers
+
+    def _image(self, frame):
+        return OnnxBackend._image(self, frame)
+
+    def _predict(self, img):
+        """(scores [N, Q] probabilities, boxes [N, 4] cx, cy, w, h as fractions of the padded square) of a BGR image"""
+        torch = self.torch
+        rgb = self.np.ascontiguousarray(img[:, :, ::-1])
+        px = self.processor(images=rgb, return_tensors="pt")["pixel_values"]
+        with torch.inference_mode():
+            out = self.model(input_ids=self.inputs_text["input_ids"].to(self.dev), attention_mask=self.inputs_text["attention_mask"].to(self.dev),
+                             pixel_values=px.to(self.dev))
+            return torch.sigmoid(out.logits[0]).float().cpu().numpy(), out.pred_boxes[0].float().cpu().numpy()
+
+    # ---- tiles (SAHI-like): small far-away objects get more pixels when the frame is cut into overlapping tiles
+    def _tile_rects(self, w0, h0, n, overlap=0.2):
+        """n x n tiles of a w0 x h0 frame, each overlapping its neighbours by `overlap` of a tile: [(x, y, w, h)] in pixels"""
+        n = max(1, int(n))
+        tw, th = w0 / (n - (n - 1) * overlap), h0 / (n - (n - 1) * overlap)
+        step_x, step_y = (w0 - tw) / (n - 1) if n > 1 else 0, (h0 - th) / (n - 1) if n > 1 else 0
+        return [(int(round(i * step_x)), int(round(j * step_y)), int(round(tw)), int(round(th))) for j in range(n) for i in range(n)]
+
+    def _found_text(self, img, tiles=1):
+        """[(classId, score, [x1, y1, x2, y2] fractions of img, query)] for the text queries, on the whole image or on n x n tiles (+ the whole)"""
+        np = self.np
+        h0, w0 = img.shape[:2]
+        scores, boxes = self._predict(img)
+        found = merge_queries(scores, unpad_boxes(boxes, w0, h0), self.class_of, self.conf, self.iou, 10 ** 6)
+        if tiles and tiles > 1:
+            for (x, y, w, h) in self._tile_rects(w0, h0, tiles):
+                sc, bx = self._predict(img[y:y + h, x:x + w])
+                for c, s, (x1, y1, x2, y2), q in merge_queries(sc, unpad_boxes(bx, w, h), self.class_of, self.conf, self.iou, 10 ** 6):
+                    found.append((c, s, [(x + x1 * w) / w0, (y + y1 * h) / h0, (x + x2 * w) / w0, (y + y2 * h) / h0], q))
+            found = self._nms_groups(found)
+        found.sort(key=lambda d: -d[1])
+        return found[:self.max_det]
+
+    def _nms_groups(self, found):
+        """per-class NMS over the boxes of several tiles (negative queries: each its own group, as in merge_queries)"""
+        np = self.np
+        out, groups = [], {}
+        for d in found:
+            groups.setdefault((d[0], d[3]) if d[0] < 0 else (d[0], -1), []).append(d)
+        for g in groups.values():
+            b = np.array([d[2] for d in g], dtype=np.float64)
+            s = np.array([d[1] for d in g], dtype=np.float64)
+            out += [g[i] for i in nms(b, s, self.iou)]
+        return out
+
+    def _similar(self, img, exemplars, threshold):
+        """OWLv2 image-guided detection: the example boxes ([x, y, w, h] fractions of the frame) are cut out as query images and every box of the
+        frame is scored against them (the best of the examples): [(score, [x1, y1, x2, y2])], best first, per-box NMS"""
+        np, torch = self.np, self.torch
+        h0, w0 = img.shape[:2]
+        rgb = np.ascontiguousarray(img[:, :, ::-1])
+        target = self.processor(images=rgb, return_tensors="pt")["pixel_values"].to(self.dev)
+        best_s, best_b = [], []
+        for (ex, ey, ew, eh) in exemplars:
+            x1, y1 = max(0, int(ex * w0)), max(0, int(ey * h0))
+            x2, y2 = min(w0, max(x1 + 2, int((ex + ew) * w0))), min(h0, max(y1 + 2, int((ey + eh) * h0)))
+            crop = rgb[y1:y2, x1:x2]
+            if crop.shape[0] < 2 or crop.shape[1] < 2:
+                continue
+            q = self.processor(images=crop, return_tensors="pt")["pixel_values"].to(self.dev)
+            with torch.inference_mode():
+                out = self.model.image_guided_detection(pixel_values=target, query_pixel_values=q)
+            sc = torch.sigmoid(out.logits[0]).float().cpu().numpy().reshape(-1)
+            bx = out.target_pred_boxes[0].float().cpu().numpy()
+            best_s.append(sc)
+            best_b.append(unpad_boxes(bx, w0, h0))
+        if not best_s:
+            return []
+        scores = np.concatenate(best_s)
+        boxes = np.concatenate(best_b, 0)
+        keep = np.nonzero(scores >= threshold)[0]
+        if not len(keep):
+            return []
+        b, s = boxes[keep], scores[keep]
+        found = [(float(s[i]), b[i].tolist()) for i in nms(b, s, 0.3)]
+        # image-guided scores are not calibrated like the text ones: next to the best match (the example itself scores about 1) a weak one is noise
+        floor = max(threshold, 0.5 * found[0][0]) if found else threshold
+        return [d for d in found if d[0] >= floor][:SIMILAR_MAX]
+
+    def infer(self, frame, extra=None):
+        """extra (optional, per call): {"tiles": n} cuts the frame into n x n tiles; {"exemplars": [[x, y, w, h]...], "threshold": 0.3, "classId": 0,
+        "label": "name"} answers the boxes that look like the examples (image-guided) instead of the text queries"""
+        extra = extra or {}
+        img = self._image(frame)
+        h0, w0 = img.shape[:2]
+        out = []
+        ex = extra.get("exemplars")
+        if ex:
+            if not isinstance(ex, list) or not all(isinstance(e, list) and len(e) == 4 and all(isinstance(v, (int, float)) for v in e) for e in ex):
+                raise WorkerError("BAD_REQUEST", "exemplars is a list of [x, y, w, h] fractions of the frame")
+            cid, label = int(extra.get("classId", 0)), str(extra.get("label", "similar"))
+            for sc, (x1, y1, x2, y2) in self._similar(img, ex, float(extra.get("threshold", 0.3)))[:self.max_det]:
+                if x2 > x1 and y2 > y1:
+                    out.append({"label": label, "classId": cid, "confidence": round(sc, 4),
+                                "box": [round(x1, 5), round(y1, 5), round(x2 - x1, 5), round(y2 - y1, 5)]})
+            return out
+        tiles = int(extra.get("tiles", 1) or 1)
+        if tiles < 1 or tiles > 4:
+            raise WorkerError("BAD_REQUEST", "tiles is 1 to 4")
+        for c, sc, (x1, y1, x2, y2), qi in self._found_text(img, tiles):
+            if x2 <= x1 or y2 <= y1:
+                continue
+            out.append({"label": self.queries[qi] if c < 0 else self.names[c] if c < len(self.names) else str(c), "classId": int(c), "confidence": round(float(sc), 4),
+                        "box": [round(x1, 5), round(y1, 5), round(x2 - x1, 5), round(y2 - y1, 5)]})
+        return out
+
+
 try:
     import numpy  # noqa: F401
     import cv2  # noqa: F401
@@ -530,6 +759,16 @@ try:
     BACKENDS["ocr"] = OcrBackend
 except ImportError as _e:
     log("no onnx backend: %s" % _e)
+
+try:
+    # found, not imported: importing torch takes seconds and `hello` must answer at once; a broken install is NO_BACKEND at load
+    import importlib.util
+    if all(importlib.util.find_spec(_m) is not None for _m in ("numpy", "cv2", "torch", "transformers")):
+        BACKENDS["openvocab"] = OpenVocabBackend
+    else:
+        log("no openvocab backend: torch, transformers, numpy and opencv are needed")
+except (ImportError, ValueError) as _e:
+    log("no openvocab backend: %s" % _e)
 
 
 def _has(provider):
@@ -567,7 +806,10 @@ class Worker(object):
         options = dict(options, device=req.get("device", "cpu"))
         if "path" in req:
             options = dict(options, path=req["path"])
-        backend_obj = cls(options)
+        try:
+            backend_obj = cls(options)
+        except ImportError as e:   # the packages are there but do not import
+            raise WorkerError("NO_BACKEND", "the %s backend cannot load its libraries: %s" % (backend, e))
         self.models[name] = backend_obj
         out = {"model": name, "backend": backend, "device": req.get("device", "cpu")}
         if hasattr(backend_obj, "opset"):   # what the host may want to know about the model it loaded
@@ -589,7 +831,16 @@ class Worker(object):
             raise WorkerError("BAD_FRAME", "a frame is {format: jpeg | bgr24 | rgb24 | gray8, width, height, path | b64}")
         data = frame_bytes(frame)
         t0 = time.time()
-        found = m.infer({"format": frame["format"], "width": frame.get("width"), "height": frame.get("height"), "data": data})
+        fr = {"format": frame["format"], "width": frame.get("width"), "height": frame.get("height"), "data": data}
+        extra = req.get("extra")
+        if extra is not None:
+            if not isinstance(extra, dict):
+                raise WorkerError("BAD_REQUEST", "extra is a JSON object")
+            if not hasattr(m, "_found_text"):
+                raise WorkerError("BAD_REQUEST", "the %s backend takes no extra (tiles, exemplars)" % getattr(m, "name", "?"))
+            found = m.infer(fr, extra)
+        else:
+            found = m.infer(fr)
         ms = (time.time() - t0) * 1000.0
         self.frames += 1
         self.total_ms += ms
