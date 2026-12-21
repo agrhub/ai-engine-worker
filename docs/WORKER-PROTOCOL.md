@@ -95,8 +95,11 @@ without any model. `onnx` (Python worker, needs numpy, onnxruntime and opencv; a
 (`yolo`: Ultralytics YOLOv8/11 output with a letterboxed input, or YOLOv5 `[N, 5 + classes]`, told apart by the shape; `rtdetr`: logits and boxes
 outputs; `attr`: a classification with one score per class, the first `split` (10) classes one attribute and the rest another: the detection's
 `label` is the best of the first (`other` when its score is not above `conf`) and `attributes.type` the best of the rest, as the vehicle attribute
-model of CamOS is read; by default chosen by the number of outputs), `pad` (the grey of the letterbox, default 114; the CamOS models use 0). The
-input need not be square (the width and height come from the model). A detection may carry `attributes`, a flat object of strings and numbers.
+model of CamOS is read; `pose`: YOLOv8-pose `[56, N]`, one `person` per detection with `attributes.keypoints`, 17 `[x, y, score]` (x and y
+fractions of the frame) in the COCO order nose, eyes, ears, shoulders, elbows, wrists, hips, knees, ankles (left before right); by default
+chosen by the number of outputs), `pad` (the grey of the letterbox, default 114; the CamOS models use 0). The
+input need not be square (the width and height come from the model). A detection may carry `attributes`, an object of strings and numbers
+(the keypoints of `pose` are a list).
 
 `ocr` (Python worker): PaddleOCR PP-OCRv4 without Paddle: `load` takes `options.det`, `options.rec` (the two ONNX models) and `options.keys` (the
 character list, one per line) and answers a frame with one detection per line of text: `label` "text", the box that holds it, and
