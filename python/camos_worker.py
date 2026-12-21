@@ -13,7 +13,7 @@ import sys
 import time
 
 CONTRACT = 1
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 STARTED = time.time()
 
