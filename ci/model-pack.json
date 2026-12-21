@@ -1,0 +1,13 @@
+{
+  "pack": "2026.12.2",
+  "about": "The built-in models of the AI worker. The files are not in this repository (some are AgrHub's own): make_model_pack.py takes them from a folder given on the command line. Options here are defaults; the host's options win.",
+  "models": [
+    {"id": "coco", "backend": "onnx", "file": "coco.onnx", "from": "dnn/yolo-cpu.onnx", "about": "YOLO, 80 COCO classes + face", "options": {}},
+    {"id": "vessel", "backend": "onnx", "file": "vessel.onnx", "from": "dnn/semirigid.onnx", "about": "AgrHub vessel detector", "options": {}},
+    {"id": "vehicle-attr", "backend": "onnx", "file": "vehicle-attr.onnx", "from": "dnn/vehicle_attribute_model.onnx", "about": "vehicle colour and type", "options": {"decoder": "attr"}},
+    {"id": "plate", "backend": "onnx", "file": "plate.onnx", "from": "dnn/yolov8n-plate-license.onnx", "about": "licence plate detector (YOLOv8n)", "options": {"classes": ["plate"]}},
+    {"id": "pose", "backend": "onnx", "file": "pose.onnx", "from": "dnn/yolov8n-pose.onnx", "about": "person keypoints (YOLOv8n-pose)", "options": {"decoder": "pose", "conf": 0.4}},
+    {"id": "ocr", "backend": "ocr", "files": {"det": "ocr/det.onnx", "rec": "ocr/rec.onnx", "keys": "ocr/keys.txt"},
+     "from": {"det": "ocr/ch_PP-OCRv4_det_infer.onnx", "rec": "ocr/ch_PP-OCRv4_rec_infer.onnx", "keys": "ocr/ppocr_keys_v1.txt"}, "about": "PP-OCRv4", "options": {}}
+  ]
+}

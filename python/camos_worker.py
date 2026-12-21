@@ -13,7 +13,7 @@ import sys
 import time
 
 CONTRACT = 1
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 STARTED = time.time()
 
@@ -255,7 +255,7 @@ class OnnxBackend(object):
         self.pad = int(options.get("pad", 114))   # the grey of the letterbox (the CamOS models were trained with black: 0)
         outs = sess.get_outputs()
         self.decoder = options.get("decoder") or ("rtdetr" if len(outs) == 2 else "yolo")
-        if self.decoder not in ("yolo", "rtdetr", "attr"):
+        if self.decoder not in ("yolo", "rtdetr", "attr", "pose"):
             raise WorkerError("BAD_MODEL", "unknown decoder %s" % self.decoder)
         self.conf = float(options.get("conf", 0.25))
         self.iou = float(options.get("iou", 0.45))
@@ -288,7 +288,7 @@ class OnnxBackend(object):
         img = self._image(frame)
         h0, w0 = img.shape[:2]
         sz = self.size
-        if self.decoder in ("yolo", "attr"):
+        if self.decoder in ("yolo", "attr", "pose"):
             tw, th = self.in_w, self.in_h
             r = min(tw / w0, th / h0)
             nw, nh = int(round(w0 * r)), int(round(h0 * r))
@@ -312,6 +312,8 @@ class OnnxBackend(object):
             kind = self.names[self.split + ti] if len(rest) and float(rest[ti]) > self.conf else "other"
             return [{"label": color, "classId": ci, "confidence": round(float(first[ci]), 4), "box": [0.0, 0.0, 1.0, 1.0],
                      "attributes": {"type": kind, "typeConfidence": round(float(rest[ti]), 4) if len(rest) else 0.0}}]
+        if self.decoder == "pose":
+            return self._pose(outs[0][0], r, left, top, w0, h0)
         if self.decoder == "yolo":
             p = outs[0][0]
             if p.shape[0] > p.shape[1]:   # YOLOv5 [N, 5 + classes: x y w h objectness classes...]: the columns of YOLOv8 are the other way
@@ -348,6 +350,38 @@ class OnnxBackend(object):
             out.append({"label": self.names[c] if c < len(self.names) else str(c), "classId": int(c), "confidence": round(float(sc), 4),
                         "box": [round(float(x1 / w0), 5), round(float(y1 / h0), 5), round(float((x2 - x1) / w0), 5), round(float((y2 - y1) / h0), 5)]})
         return out
+
+    def _pose(self, p, r, left, top, w0, h0):
+        """YOLOv8-pose [56, N]: box (cx, cy, w, h), the person score, 17 COCO keypoints (x, y, score); one person per detection, the
+        keypoints in attributes.keypoints as [x, y, score] with x and y fractions of the frame (KEYPOINTS names them)"""
+        np = self.np
+        p = p.T
+        conf = p[:, 4]
+        m = conf >= self.conf
+        p, conf = p[m], conf[m]
+        out = []
+        if not len(p):
+            return out
+        cx, cy, w, hh = p[:, 0], p[:, 1], p[:, 2], p[:, 3]
+        b = np.stack([cx - w / 2, cy - hh / 2, cx + w / 2, cy + hh / 2], 1)
+        b[:, [0, 2]] = (b[:, [0, 2]] - left) / r
+        b[:, [1, 3]] = (b[:, [1, 3]] - top) / r
+        for i in nms(b, conf, self.iou):
+            x1, y1, x2, y2 = max(0.0, b[i][0]), max(0.0, b[i][1]), min(float(w0), b[i][2]), min(float(h0), b[i][3])
+            if x2 <= x1 or y2 <= y1:
+                continue
+            k = p[i][5:].reshape(-1, 3)
+            kps = [[round(float(min(max((kx - left) / r / w0, 0.0), 1.0)), 5), round(float(min(max((ky - top) / r / h0, 0.0), 1.0)), 5),
+                    round(float(ks), 4)] for kx, ky, ks in k]
+            out.append({"label": "person", "classId": 0, "confidence": round(float(conf[i]), 4),
+                        "box": [round(float(x1 / w0), 5), round(float(y1 / h0), 5), round(float((x2 - x1) / w0), 5), round(float((y2 - y1) / h0), 5)],
+                        "attributes": {"keypoints": kps}})
+        return out
+
+
+# the 17 keypoints of the pose decoder, in the order of attributes.keypoints
+KEYPOINTS = ["nose", "left_eye", "right_eye", "left_ear", "right_ear", "left_shoulder", "right_shoulder", "left_elbow", "right_elbow",
+             "left_wrist", "right_wrist", "left_hip", "right_hip", "left_knee", "right_knee", "left_ankle", "right_ankle"]
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
@@ -779,6 +813,48 @@ def _has(provider):
         return False
 
 
+# ---- built-in models: the signed model pack of this worker version, unpacked by the host into one folder (CAMOS_WORKER_MODELS) with a
+# manifest.json {"pack": "<version>", "models": [{"id", "backend", "file" | "files": {option: file}, "options": {...}, "sha256": {...}}]}.
+# A load whose path is "builtin:<id>" takes its files and default options from there (the options of the request win).
+def models_dir():
+    return os.environ.get("CAMOS_WORKER_MODELS") or ""
+
+
+def model_pack():
+    d = models_dir()
+    if not d:
+        return None
+    try:
+        with open(os.path.join(d, "manifest.json"), encoding="utf-8") as f:
+            m = json.load(f)
+        return m if isinstance(m, dict) and isinstance(m.get("models"), list) else None
+    except (OSError, ValueError):
+        return None
+
+
+def resolve_builtin(path, options):
+    """(path, options) of a builtin:<id> load: the file of the model in the pack and its default options; anything else is returned as is"""
+    if not (isinstance(path, str) and path.startswith("builtin:")):
+        return path, options
+    mid = path[len("builtin:"):]
+    pack = model_pack()
+    if pack is None:
+        raise WorkerError("NO_MODEL_PACK", "no model pack here: install the AI worker models (CAMOS_WORKER_MODELS=%s)" % (models_dir() or "unset"))
+    entry = next((m for m in pack["models"] if isinstance(m, dict) and m.get("id") == mid), None)
+    if entry is None:
+        raise WorkerError("BAD_MODEL", "the model pack %s has no model %s" % (pack.get("pack", "?"), mid))
+    d = models_dir()
+    merged = dict(entry.get("options") or {})
+    for k, f in (entry.get("files") or {}).items():
+        merged[k] = os.path.join(d, f)
+    merged.update(options)
+    file = entry.get("file")
+    out = os.path.join(d, file) if file else None
+    if out is not None and not os.path.isfile(out):
+        raise WorkerError("BAD_MODEL", "the model pack lacks %s" % file)
+    return out, merged
+
+
 class Worker(object):
     def __init__(self):
         self.models = {}
@@ -789,7 +865,10 @@ class Worker(object):
 
     # ---- operations: each takes the request and returns the fields of the answer
     def op_hello(self, req):
+        pack = model_pack()
         return {"contract": CONTRACT, "worker": "python", "version": VERSION, "backends": sorted(BACKENDS), "pid": os.getpid(),
+                "modelPack": pack.get("pack") if pack else None,
+                "builtin": sorted(m.get("id") for m in pack["models"] if isinstance(m, dict) and m.get("id")) if pack else [],
                 "frameTransports": ["b64", "path"],
                 "devices": ["cpu"] + (["dml"] if "onnx" in BACKENDS and _has("DmlExecutionProvider") else [])
                 + (["cuda"] if "onnx" in BACKENDS and _has("CUDAExecutionProvider") else [])}
@@ -805,7 +884,9 @@ class Worker(object):
         options = req.get("options") or {}
         options = dict(options, device=req.get("device", "cpu"))
         if "path" in req:
-            options = dict(options, path=req["path"])
+            path, options = resolve_builtin(req["path"], options)
+            if path is not None:
+                options = dict(options, path=path)
         try:
             backend_obj = cls(options)
         except ImportError as e:   # the packages are there but do not import

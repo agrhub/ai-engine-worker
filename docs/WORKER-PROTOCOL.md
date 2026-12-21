@@ -55,8 +55,8 @@ gap this transport is meant to close; it was not measured again on the GPU.
 
 | op | request fields | answer fields |
 |---|---|---|
-| `hello` | | `contract` (1), `worker` (`python`), `version`, `backends` (names `load` accepts), `devices`, `pid`, `frameTransports` (`b64`, `path`; absent in older workers: inline only) |
-| `load` | `model` (a name the host picks), `backend`, `device` (`cpu`, `cuda:0`, `openvino:GPU`...), `path` (the model file), `options` (backend specific: input size, thresholds, classes...) | `model`, `backend`, `device` |
+| `hello` | | `contract` (1), `worker` (`python`), `version`, `backends` (names `load` accepts), `devices`, `pid`, `frameTransports` (`b64`, `path`; absent in older workers: inline only), `modelPack` (version of the installed model pack or null), `builtin` (ids of its models) |
+| `load` | `model` (a name the host picks), `backend`, `device` (`cpu`, `cuda:0`, `openvino:GPU`...), `path` (the model file, or `builtin:<id>` for a model of the model pack), `options` (backend specific: input size, thresholds, classes...) | `model`, `backend`, `device` |
 | `unload` | `model` | `models` (still loaded) |
 | `infer` | `model`, `ts` (unix ms of the frame, echoed), `frame` | `model`, `ts`, `ms` (time in the model), `detections` |
 | `ping` | | `uptimeMs`, `models` |
@@ -72,7 +72,7 @@ A **detection** is `{"label", "classId", "confidence", "box": [x, y, w, h]}`, th
 
 `BAD_JSON`, `BAD_REQUEST`, `BAD_OP`, `NO_BACKEND` (the backend is not in this build), `NO_DEVICE` (the device is not in this build, or the runtime
 would have fallen back to the CPU instead of taking the model), `BAD_MODEL` (the model file or options are not usable: wrong opset, missing
-file...), `NO_MODEL` (infer before load), `BAD_FRAME`, `INTERNAL`.
+file, a `builtin:<id>` the pack does not have...), `NO_MODEL_PACK` (a `builtin:` load without an installed model pack), `NO_MODEL` (infer before load), `BAD_FRAME`, `INTERNAL`.
 
 ## Supervision (host side)
 
@@ -95,8 +95,11 @@ without any model. `onnx` (Python worker, needs numpy, onnxruntime and opencv; a
 (`yolo`: Ultralytics YOLOv8/11 output with a letterboxed input, or YOLOv5 `[N, 5 + classes]`, told apart by the shape; `rtdetr`: logits and boxes
 outputs; `attr`: a classification with one score per class, the first `split` (10) classes one attribute and the rest another: the detection's
 `label` is the best of the first (`other` when its score is not above `conf`) and `attributes.type` the best of the rest, as the vehicle attribute
-model of CamOS is read; by default chosen by the number of outputs), `pad` (the grey of the letterbox, default 114; the CamOS models use 0). The
-input need not be square (the width and height come from the model). A detection may carry `attributes`, a flat object of strings and numbers.
+model of CamOS is read; `pose`: YOLOv8-pose `[56, N]`, one `person` per detection with `attributes.keypoints`, 17 `[x, y, score]` (x and y
+fractions of the frame) in the COCO order nose, eyes, ears, shoulders, elbows, wrists, hips, knees, ankles (left before right); by default
+chosen by the number of outputs), `pad` (the grey of the letterbox, default 114; the CamOS models use 0). The
+input need not be square (the width and height come from the model). A detection may carry `attributes`, an object of strings and numbers
+(the keypoints of `pose` are a list).
 
 `ocr` (Python worker): PaddleOCR PP-OCRv4 without Paddle: `load` takes `options.det`, `options.rec` (the two ONNX models) and `options.keys` (the
 character list, one per line) and answers a frame with one detection per line of text: `label` "text", the box that holds it, and
@@ -126,6 +129,21 @@ SAHI-like mode for small far-away objects; it costs 1 + n*n model runs); `{"exem
 first) with the given `classId` and `label`; the text queries are not used then.
 
 OpenVINO, TensorRT and the DirectML flavours are added with the same `load` and `infer` fields and are covered by the same contract tests plus their own accuracy tests against the CPU result. (A C++ worker spoke this protocol too, with the `null` and `onnx` backends: it was no faster than the Python one and was removed; the protocol does not depend on the language.)
+
+## Built-in models (model pack)
+
+The common models (COCO, vessel, vehicle attributes, licence plate, pose, PP-OCRv4) are not in the worker package and not in this repository:
+they ship as a **model pack**, `model-pack-<pack>.tar.gz`, built by `ci/make_model_pack.py` from `ci/model-pack.json`. The host unpacks it
+into one folder and starts the worker with `CAMOS_WORKER_MODELS=<folder>`. The folder holds `manifest.json`:
+
+```json
+{"schema": 1, "pack": "2026.12.1", "models": [
+  {"id": "coco", "backend": "onnx", "file": "coco.onnx", "options": {}, "sha256": {"coco.onnx": "<hex>"}},
+  {"id": "ocr", "backend": "ocr", "files": {"det": "ocr/det.onnx", "rec": "ocr/rec.onnx", "keys": "ocr/keys.txt"}, "sha256": {...}}]}
+```
+
+`load` with `path: "builtin:coco"` loads `<folder>/coco.onnx`; a model of several files (`files`) gets them as options. The `options` of the
+manifest are defaults, the options of the request win.
 
 ## Contract tests
 
