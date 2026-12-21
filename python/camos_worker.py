@@ -779,6 +779,48 @@ def _has(provider):
         return False
 
 
+# ---- built-in models: the signed model pack of this worker version, unpacked by the host into one folder (CAMOS_WORKER_MODELS) with a
+# manifest.json {"pack": "<version>", "models": [{"id", "backend", "file" | "files": {option: file}, "options": {...}, "sha256": {...}}]}.
+# A load whose path is "builtin:<id>" takes its files and default options from there (the options of the request win).
+def models_dir():
+    return os.environ.get("CAMOS_WORKER_MODELS") or ""
+
+
+def model_pack():
+    d = models_dir()
+    if not d:
+        return None
+    try:
+        with open(os.path.join(d, "manifest.json"), encoding="utf-8") as f:
+            m = json.load(f)
+        return m if isinstance(m, dict) and isinstance(m.get("models"), list) else None
+    except (OSError, ValueError):
+        return None
+
+
+def resolve_builtin(path, options):
+    """(path, options) of a builtin:<id> load: the file of the model in the pack and its default options; anything else is returned as is"""
+    if not (isinstance(path, str) and path.startswith("builtin:")):
+        return path, options
+    mid = path[len("builtin:"):]
+    pack = model_pack()
+    if pack is None:
+        raise WorkerError("NO_MODEL_PACK", "no model pack here: install the AI worker models (CAMOS_WORKER_MODELS=%s)" % (models_dir() or "unset"))
+    entry = next((m for m in pack["models"] if isinstance(m, dict) and m.get("id") == mid), None)
+    if entry is None:
+        raise WorkerError("BAD_MODEL", "the model pack %s has no model %s" % (pack.get("pack", "?"), mid))
+    d = models_dir()
+    merged = dict(entry.get("options") or {})
+    for k, f in (entry.get("files") or {}).items():
+        merged[k] = os.path.join(d, f)
+    merged.update(options)
+    file = entry.get("file")
+    out = os.path.join(d, file) if file else None
+    if out is not None and not os.path.isfile(out):
+        raise WorkerError("BAD_MODEL", "the model pack lacks %s" % file)
+    return out, merged
+
+
 class Worker(object):
     def __init__(self):
         self.models = {}
@@ -789,7 +831,10 @@ class Worker(object):
 
     # ---- operations: each takes the request and returns the fields of the answer
     def op_hello(self, req):
+        pack = model_pack()
         return {"contract": CONTRACT, "worker": "python", "version": VERSION, "backends": sorted(BACKENDS), "pid": os.getpid(),
+                "modelPack": pack.get("pack") if pack else None,
+                "builtin": sorted(m.get("id") for m in pack["models"] if isinstance(m, dict) and m.get("id")) if pack else [],
                 "frameTransports": ["b64", "path"],
                 "devices": ["cpu"] + (["dml"] if "onnx" in BACKENDS and _has("DmlExecutionProvider") else [])
                 + (["cuda"] if "onnx" in BACKENDS and _has("CUDAExecutionProvider") else [])}
@@ -805,7 +850,9 @@ class Worker(object):
         options = req.get("options") or {}
         options = dict(options, device=req.get("device", "cpu"))
         if "path" in req:
-            options = dict(options, path=req["path"])
+            path, options = resolve_builtin(req["path"], options)
+            if path is not None:
+                options = dict(options, path=path)
         try:
             backend_obj = cls(options)
         except ImportError as e:   # the packages are there but do not import

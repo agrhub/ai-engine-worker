@@ -34,9 +34,19 @@ The folder inside the archive is the layout a host expects: `<workerRoot>/<platf
       "glibc": "2.28",
       "needs": []
     }
-  ]
+  ],
+  "modelPack": {
+    "version": "2026.12.1",
+    "url": "https://store.agrhub.com/<path>/model-pack-2026.12.1.tar.gz",
+    "size": 145443887,
+    "sha256": "<hex>"
+  }
 }
 ```
+
+- `modelPack`: the built-in models this worker version goes with (see docs/WORKER-PROTOCOL.md, Built-in models). Some models are AgrHub's own,
+  so the pack is not a GitHub asset: it is hosted on store.agrhub.com. It is covered by the same signature as the packages (its SHA-256 is in
+  the signed manifest). The host installs the worker and the pack together and updates both with the worker.
 
 - `platform`: `linux-x86_64`, `linux-arm64` (the same names `WorkerLocator` uses).
 - `flavour`: `cpu`, `cuda`. A `cuda` package lists what the host must provide in `needs` (for example `nvidia-driver>=525`, `cuda12`, `cudnn9`).
@@ -59,6 +69,8 @@ openssl pkeyutl -verify -rawin -pubin -inkey release-signing.pub -in manifest.js
 1. Set `VERSION`, push, and wait for the `build` workflow: it builds both CPU packages on glibc 2.28 and runs them on every distribution of
    the test matrix. Release only a run where every job passed. Take its archives with `gh run download <run id> -n worker-x86_64 -n worker-aarch64`;
    `glibc.txt` in each artifact is the glibc of the build (the `glibc` of the manifest).
-2. Write `manifest.json`, sign it on the maintainer's machine (the private key is never given to the CI), check the signature with the public key.
-3. `gh release create v<VERSION> <assets...> --title "Worker <VERSION>" --notes-file <notes>`.
-4. Download the assets of the release again and check every SHA-256 against the manifest.
+2. Build the model pack when it changed (`python3 ci/make_model_pack.py <folder of the source models> <out>`, set `pack` in
+   `ci/model-pack.json` first), upload it to store.agrhub.com, and put its version, URL, size and SHA-256 in `modelPack`.
+3. Write `manifest.json`, sign it on the maintainer's machine (the private key is never given to the CI), check the signature with the public key.
+4. `gh release create v<VERSION> <assets...> --title "Worker <VERSION>" --notes-file <notes>`.
+5. Download the assets of the release again and check every SHA-256 against the manifest.
