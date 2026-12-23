@@ -5,8 +5,17 @@ writes `model.onnx` and `model.json`, the two files the `onnx` backend of the wo
 Hugging Face `transformers` (`RTDetrForObjectDetection`, base `PekingU/rtdetr_r18vd`), PyTorch, ONNX Runtime, OpenCV; no Ultralytics. It is the
 same recipe as the Colab notebook of CamOS (`train_rtdetr.ipynb`) with a CPU-friendly default and the events a host can follow.
 
-Needs: `torch`, `transformers`, `onnx`, `onnxruntime`, `opencv-python`, `numpy`, `pyyaml`. The base model is downloaded from the Hugging Face hub on
-the first run (into the Hugging Face cache).
+Needs: `torch`, `transformers`, `onnx`, `onnxruntime`, `opencv-python`, `numpy`, `pyyaml`, `scipy`. The base model is downloaded from the Hugging Face
+hub on the first run (into the Hugging Face cache).
+
+## The trainer pack
+
+A host need not have Python: `python/freeze_trainer.sh` (run by `ci/build_trainer.sh` in manylinux_2_28) freezes the trainer with PyTorch for the CPU
+into a folder, `camos_trainer/camos_trainer` plus `camos_trainer/_internal/`, and puts the base model in `camos_trainer/base/rtdetr_r18vd/`. The
+executable uses that copy whenever `--base` is not given or is `PekingU/rtdetr_r18vd`, and sets the Hugging Face hub offline, so training needs no
+network. `CAMOS_TRAINER_BASE` points to another copy. It is released as the extra package `trainer` of the worker (RELEASING.md, `extras`);
+CamOS installs it from Settings > AI worker or from the Train card of a custom model, into `<workerRoot>/extras/trainer/<platform>/<flavour>/`.
+CI trains a synthetic dataset for one epoch with the frozen executable and the hub unreachable, on the build machine and on five distributions.
 
 ## Dataset
 

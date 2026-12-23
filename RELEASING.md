@@ -48,6 +48,11 @@ The folder inside the archive is the layout a host expects: `<workerRoot>/<platf
   so the pack is not a GitHub asset: it is hosted on store.agrhub.com. It is covered by the same signature as the packages (its SHA-256 is in
   the signed manifest). The host installs the worker and the pack together and updates both with the worker.
 
+- `extras`: packages that go with this worker version but are installed only on request, one entry per id, platform and flavour:
+  `{"id": "trainer", "version": "0.4.0", "platform": "linux-x86_64", "flavour": "cpu", "file": "ai-engine-worker-trainer-0.4.0-linux-x86_64-cpu.tar.gz",
+  "size": <bytes>, "sha256": "<hex>", "glibc": "2.28", "run": "camos_trainer/camos_trainer", "needs": []}`. The archive holds
+  `<platform>/<flavour>/...` only (no links), `run` is the executable inside that folder; the host runs `run --version` before it swaps the package
+  in. `trainer` is the trainer of custom models (docs/TRAINER.md, The trainer pack), built by `ci/build_trainer.sh` (`trainer-<arch>` artifacts).
 - `platform`: `linux-x86_64`, `linux-arm64` (the same names `WorkerLocator` uses).
 - `flavour`: `cpu`, `cuda`. A `cuda` package lists what the host must provide in `needs` (for example `nvidia-driver>=525`, `cuda12`, `cudnn9`).
 - `contract`: the range of protocol contracts this worker speaks. A host refuses a package whose range does not contain the contract it speaks.
