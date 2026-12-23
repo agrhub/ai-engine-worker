@@ -5,7 +5,7 @@ writes `model.onnx` and `model.json`, the two files the `onnx` backend of the wo
 Hugging Face `transformers` (`RTDetrForObjectDetection`, base `PekingU/rtdetr_r18vd`), PyTorch, ONNX Runtime, OpenCV; no Ultralytics. It is the
 same recipe as the Colab notebook of CamOS (`train_rtdetr.ipynb`) with a CPU-friendly default and the events a host can follow.
 
-Needs: `torch`, `transformers`, `onnx`, `onnxruntime`, `opencv-python`, `numpy`, `pyyaml`, `scipy`. The base model is downloaded from the Hugging Face
+Needs: `torch`, `transformers`, `onnx`, `onnxruntime`, `opencv-python`, `numpy`, `pyyaml`, `scipy`, `pillow` (transformers loads the box helpers of RT-DETR only with it). The base model is downloaded from the Hugging Face
 hub on the first run (into the Hugging Face cache).
 
 ## The trainer pack
