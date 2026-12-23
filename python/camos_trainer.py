@@ -642,7 +642,8 @@ def main(argv=None):
     e.add_argument("--threads", type=int, default=2)
     ap.add_argument("--version", action="version", version=TRAINER_VERSION)
     args = ap.parse_args(argv)
-    if getattr(args, "base", "") is None:
+    # the base of the pack stands for its model id: a host that names PekingU/rtdetr_r18vd gets the copy of the pack, with no network
+    if hasattr(args, "base") and args.base in (None, BASE):
         local = bundled_base()
         args.base = local or BASE
         if local:
