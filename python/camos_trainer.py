@@ -21,6 +21,25 @@ import sys
 import time
 
 BASE = "PekingU/rtdetr_r18vd"
+TRAINER_VERSION = "0.4.0"
+
+
+def base_name(args):
+    """the base as a model id for the events and model.json (the folder of the pack is the same model as BASE)"""
+    return BASE if args.base == bundled_base() else args.base
+
+
+def bundled_base():
+    """The base model shipped in the trainer pack (base/rtdetr_r18vd beside the frozen executable, or CAMOS_TRAINER_BASE), or None.
+    With it the trainer needs no network: the Hugging Face hub is set offline."""
+    given = os.environ.get("CAMOS_TRAINER_BASE")
+    roots = [given] if given else []
+    if getattr(sys, "frozen", False):
+        roots.append(os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "base", "rtdetr_r18vd"))
+    for r in roots:
+        if r and os.path.isfile(os.path.join(r, "config.json")):
+            return r
+    return None
 IMG_EXT = (".jpg", ".jpeg", ".png")
 EXIT_CANCELLED = 3
 
@@ -521,7 +540,7 @@ def cmd_train(args):
     epochs, batch = args.epochs, args.batch
     progress = STATE["progress"] = Progress(args.out)
     ev = {"event": "start", "classes": classes, "trainImages": len(train), "valImages": len(val), "epochs": epochs, "batch": batch, "size": size,
-          "device": dev, "base": args.base}
+          "device": dev, "base": base_name(args)}
     emit(ev)
     progress.write(ev)
     t_start = time.time()
@@ -571,7 +590,7 @@ def cmd_train(args):
     model.load_state_dict(best)
     onnx_path, json_path = os.path.join(args.out, "model.onnx"), os.path.join(args.out, "model.json")
     export_onnx(model, size, onnx_path)
-    meta = {"classes": classes, "decoder": "rtdetr", "input": size, "conf": 0.25, "base": args.base, "epochs": epochs, "map": 0.0, "map50": 0.0,
+    meta = {"classes": classes, "decoder": "rtdetr", "input": size, "conf": 0.25, "base": base_name(args), "epochs": epochs, "map": 0.0, "map50": 0.0,
             "trainedAt": now_iso()}
     write_json(json_path, meta)
     split = "val" if len(val) else "train"
@@ -603,7 +622,7 @@ def main(argv=None):
         p.add_argument("--epochs", type=int, default=12)
         p.add_argument("--batch", type=int, default=4)
         p.add_argument("--size", type=int, default=480)
-        p.add_argument("--base", default=BASE)
+        p.add_argument("--base", default=None, help="a Hugging Face id or folder (default: the base of the pack, else %s)" % BASE)
         p.add_argument("--threads", type=int, default=4)
         p.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
 
@@ -621,7 +640,14 @@ def main(argv=None):
     e.add_argument("--out", required=True)
     e.add_argument("--conf", type=float, default=0.05)
     e.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--version", action="version", version=TRAINER_VERSION)
     args = ap.parse_args(argv)
+    if getattr(args, "base", "") is None:
+        local = bundled_base()
+        args.base = local or BASE
+        if local:
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            os.environ["TRANSFORMERS_OFFLINE"] = "1"
     _OUT = sys.stdout
     sys.stdout = sys.stderr   # whatever a library prints goes to stderr: stdout is the events
     signal.signal(signal.SIGTERM, _on_signal)
