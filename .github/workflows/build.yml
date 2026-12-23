@@ -66,3 +66,53 @@ jobs:
         run: |
           bin="$(ls dist/linux-*/cpu/camos_worker_py)"
           bash dist/smoke/smoke-test.sh "$bin" dist/smoke
+
+  trainer:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the trainer pack, train a tiny dataset with it offline
+        run: bash ci/build_trainer.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trainer-${{ matrix.arch }}
+          path: |
+            dist/ai-engine-worker-trainer-*.tar.gz
+            dist/trainer-smoke/
+          if-no-files-found: error
+
+  trainer-test:
+    needs: trainer
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        image:
+          - ubuntu:20.04
+          - ubuntu:24.04
+          - debian:12
+          - rockylinux:8
+          - amazonlinux:2023
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: trainer-${{ matrix.arch }}
+          path: dist
+      - name: Train with the pack on ${{ matrix.image }}
+        shell: bash
+        run: |
+          command -v tar >/dev/null || (dnf install -y tar gzip || yum install -y tar gzip)
+          mkdir -p pack && tar xzf dist/ai-engine-worker-trainer-*.tar.gz -C pack
+          bin="$(ls pack/linux-*/cpu/camos_trainer/camos_trainer)"
+          bash dist/trainer-smoke/trainer-smoke.sh "$bin" dist/trainer-smoke/dataset
