@@ -15,7 +15,7 @@ pip install -q --disable-pip-version-check --upgrade pip
 # PyTorch for the CPU (the wheels of download.pytorch.org/whl/cpu carry no CUDA libraries)
 pip install -q --disable-pip-version-check "torch==${TORCH_PIN:-2.5.1}" --index-url https://download.pytorch.org/whl/cpu
 pip install -q --disable-pip-version-check "numpy==${NUMPY_PIN:-1.26.4}" "transformers==${TRANSFORMERS_PIN:-4.46.3}" "onnx==1.17.0" \
-  "onnxruntime==${ORT_PIN:-1.20.1}" opencv-python-headless==4.11.0.86 pyyaml==6.0.2 "huggingface_hub<1" pyinstaller==6.11.1
+  "onnxruntime==${ORT_PIN:-1.20.1}" opencv-python-headless==4.11.0.86 pyyaml==6.0.2 scipy==1.14.1 "huggingface_hub<1" pyinstaller==6.11.1
 python - "$work/base" <<'PY'
 import sys
 from huggingface_hub import snapshot_download
@@ -27,7 +27,7 @@ pyinstaller --onedir --noconfirm --name camos_trainer --log-level WARN --distpat
   --collect-submodules transformers.models.rt_detr --collect-data transformers \
   --copy-metadata torch --copy-metadata transformers --copy-metadata tokenizers --copy-metadata safetensors --copy-metadata huggingface_hub \
   --copy-metadata numpy --copy-metadata packaging --copy-metadata filelock --copy-metadata regex --copy-metadata requests --copy-metadata tqdm \
-  --copy-metadata pyyaml \
+  --copy-metadata pyyaml --copy-metadata scipy \
   --exclude-module tkinter --exclude-module matplotlib --exclude-module IPython \
   "$here/camos_trainer.py"
 rm -rf "$OUT_DIR"; mkdir -p "$OUT_DIR"
@@ -38,7 +38,7 @@ cp -a "$work/base" "$OUT_DIR/camos_trainer/base/rtdetr_r18vd"
 rm -rf "$OUT_DIR/camos_trainer/base/rtdetr_r18vd/.cache"
 cat > "$OUT_DIR/THIRD_PARTY_NOTICES_trainer.txt" <<'NOTICE'
 camos_trainer bundles: Python (PSF License), PyTorch (BSD-3-Clause), Hugging Face transformers, tokenizers, safetensors, huggingface_hub (Apache-2.0),
-ONNX and ONNX Runtime (Apache-2.0, MIT), NumPy (BSD-3-Clause), OpenCV (Apache-2.0, opencv-python-headless wheel), PyYAML (MIT),
+ONNX and ONNX Runtime (Apache-2.0, MIT), NumPy and SciPy (BSD-3-Clause), OpenCV (Apache-2.0, opencv-python-headless wheel), PyYAML (MIT),
 PyInstaller bootloader (GPL-2.0 with the PyInstaller exception for the generated executable).
 camos_trainer/base/rtdetr_r18vd: the RT-DETR r18vd weights of PekingU/rtdetr_r18vd on the Hugging Face hub (Apache-2.0).
 NOTICE
