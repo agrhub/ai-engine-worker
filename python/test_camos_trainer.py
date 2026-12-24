@@ -103,8 +103,35 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual((4, 1, 0, 3), (c["gt"], c["tp"], c["fp"], c["fn"]))
         self.assertEqual({"a.jpg"}, {f["image"] for f in m["falsePositives"]})
         self.assertEqual(2, len(m["falsePositives"]))
-        for k in ("split", "images", "conf", "iou", "map", "map50", "perClass", "misses", "falsePositives"):
+        for k in ("split", "images", "conf", "iou", "map", "map50", "perClass", "misses", "falsePositives", "suggested", "curve"):
             self.assertIn(k, m)
+
+    def test_suggested_threshold_is_the_best_f1(self):
+        # class x: 3 real boxes found with low scores (0.12-0.18), one false positive at 0.10; class y: one box at 0.6, a false positive at 0.3
+        gts = [[(0, 0.0, 0.0, 0.2, 0.2), (0, 0.3, 0.3, 0.5, 0.5), (0, 0.6, 0.6, 0.8, 0.8), (1, 0.0, 0.6, 0.2, 0.8)]]
+        preds = [[(0, 0.18, 0.0, 0.0, 0.2, 0.2), (0, 0.15, 0.3, 0.3, 0.5, 0.5), (0, 0.12, 0.6, 0.6, 0.8, 0.8), (0, 0.10, 0.8, 0.0, 1.0, 0.1),
+                  (1, 0.6, 0.0, 0.6, 0.2, 0.8), (1, 0.3, 0.5, 0.0, 0.7, 0.1)]]
+        s = ct.threshold_sweep(preds, gts, ["x", "y"])[1]
+        x, y = s["perClass"]
+        self.assertEqual(("x", 0.12, 1.0, 1.0), (x["name"], x["threshold"], x["precision"], x["recall"]))   # above 0.10, at or under 0.12
+        self.assertEqual(0.6, y["threshold"])   # the highest of the thresholds that drop the false positive at 0.3 and keep the box at 0.6
+        self.assertEqual(0.12, s["threshold"])   # all classes: 4 of 4 boxes, one false positive left (0.3) — better F1 than at 0.31
+        self.assertEqual(1.0, s["overall"]["recall"])
+
+    def test_sweep_points(self):
+        gts = [[(0, 0.0, 0.0, 0.2, 0.2), (0, 0.3, 0.3, 0.5, 0.5)]]
+        preds = [[(0, 0.5, 0.0, 0.0, 0.2, 0.2), (0, 0.2, 0.3, 0.3, 0.5, 0.5)]]
+        curve, s = ct.threshold_sweep(preds, gts, ["x"])
+        ts = curve["thresholds"]
+        self.assertEqual((0.05, 0.95, 91), (ts[0], ts[-1], len(ts)))
+        r = curve["perClass"][0]["recall"]
+        self.assertEqual((1.0, 1.0, 0.5, 0.5, 0.0), (r[ts.index(0.05)], r[ts.index(0.2)], r[ts.index(0.21)], r[ts.index(0.5)], r[ts.index(0.51)]))
+        self.assertEqual(0.2, s["threshold"])   # both boxes, nothing wrong: the highest threshold keeping both
+
+    def test_no_box_of_a_class_gives_no_suggestion(self):
+        s = ct.threshold_sweep([[(0, 0.5, 0.0, 0.0, 0.2, 0.2)]], [[]], ["x"])[1]
+        self.assertIsNone(s["threshold"])
+        self.assertIsNone(s["perClass"][0]["threshold"])
 
 
 @unittest.skipUnless(READY, "needs torch, transformers, onnxruntime, opencv, pyyaml")
