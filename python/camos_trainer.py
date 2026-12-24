@@ -287,11 +287,12 @@ def threshold_sweep(preds, gts, classes, iou=0.5):
         for t in ts:
             tp = len(tps) - int(np.searchsorted(tps, t - 1e-9, side="left"))
             fp = len(fps) - int(np.searchsorted(fps, t - 1e-9, side="left"))
-            p = tp / (tp + fp) if tp + fp else 0.0
+            # no box at all at this threshold: precision is undefined (null), not 0 (a chart would show a cliff)
+            p = tp / (tp + fp) if tp + fp else None
             r = tp / gt if gt else 0.0
-            pr.append(round(p, 4))
+            pr.append(round(p, 4) if p is not None else None)
             rc.append(round(r, 4))
-            f1.append(round(2 * p * r / (p + r), 4) if p + r else 0.0)
+            f1.append(round(2 * p * r / (p + r), 4) if p and p + r else 0.0)
         return pr, rc, f1
 
     def best(pr, rc, f1, gt):

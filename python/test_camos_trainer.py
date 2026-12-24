@@ -127,6 +127,9 @@ class MetricsTest(unittest.TestCase):
         r = curve["perClass"][0]["recall"]
         self.assertEqual((1.0, 1.0, 0.5, 0.5, 0.0), (r[ts.index(0.05)], r[ts.index(0.2)], r[ts.index(0.21)], r[ts.index(0.5)], r[ts.index(0.51)]))
         self.assertEqual(0.2, s["threshold"])   # both boxes, nothing wrong: the highest threshold keeping both
+        p = curve["perClass"][0]["precision"]
+        self.assertEqual((1.0, 1.0), (p[ts.index(0.2)], p[ts.index(0.5)]))
+        self.assertIsNone(p[ts.index(0.51)])   # no box at all above 0.5: undefined, not 0
 
     def test_no_box_of_a_class_gives_no_suggestion(self):
         s = ct.threshold_sweep([[(0, 0.5, 0.0, 0.0, 0.2, 0.2)]], [[]], ["x"])[1]
