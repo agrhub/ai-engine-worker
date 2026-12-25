@@ -256,6 +256,65 @@ def coco_map(preds, gts, n_classes):
     return (sum(have) / len(have) if have else 0.0), (sum(h50) / len(h50) if h50 else 0.0), ap50
 
 
+SWEEP_LOW, SWEEP_HIGH, SWEEP_STEP = 0.05, 0.95, 0.01
+
+
+def threshold_sweep(preds, gts, classes, iou=0.5):
+    """precision, recall and F1 of every class (and of all classes together) at each threshold from 0.05 to 0.95, and the suggested threshold: the one
+    with the best F1 (the higher one on a tie). The best score first matching does not depend on the threshold (a box never takes a gt from a box with a
+    higher score), so one matching at the low threshold gives every point: at threshold t the true positives are the matched boxes scoring at least t."""
+    import numpy as np
+    n_c = len(classes)
+    steps = int(round((SWEEP_HIGH - SWEEP_LOW) / SWEEP_STEP)) + 1
+    ts = [round(SWEEP_LOW + k * SWEEP_STEP, 2) for k in range(steps)]
+    tp_scores = [[] for _ in range(n_c)]
+    fp_scores = [[] for _ in range(n_c)]
+    n_gt = [0] * n_c
+    for p, g in zip(preds, gts):
+        for c in range(n_c):
+            pi = [x for x in p if x[0] == c]
+            gi = [x for x in g if x[0] == c]
+            n_gt[c] += len(gi)
+            if not pi:
+                continue
+            taken = greedy_match([x[1] for x in pi], iou_matrix([x[2:] for x in pi], [x[1:] for x in gi]), iou) if gi else [-1] * len(pi)
+            for x, tk in zip(pi, taken):
+                (tp_scores if tk >= 0 else fp_scores)[c].append(x[1])
+
+    def curve(tps, fps, gt):
+        tps, fps = np.sort(np.asarray(tps, dtype=np.float64)), np.sort(np.asarray(fps, dtype=np.float64))
+        pr, rc, f1 = [], [], []
+        for t in ts:
+            tp = len(tps) - int(np.searchsorted(tps, t - 1e-9, side="left"))
+            fp = len(fps) - int(np.searchsorted(fps, t - 1e-9, side="left"))
+            # no box at all at this threshold: precision is undefined (null), not 0 (a chart would show a cliff)
+            p = tp / (tp + fp) if tp + fp else None
+            r = tp / gt if gt else 0.0
+            pr.append(round(p, 4) if p is not None else None)
+            rc.append(round(r, 4))
+            f1.append(round(2 * p * r / (p + r), 4) if p and p + r else 0.0)
+        return pr, rc, f1
+
+    def best(pr, rc, f1, gt):
+        if not gt or max(f1) <= 0:
+            return None
+        k = max(range(len(ts)), key=lambda i: (f1[i], i))
+        return {"threshold": ts[k], "precision": pr[k], "recall": rc[k], "f1": f1[k]}
+
+    per_class, sug_class = [], []
+    for c in range(n_c):
+        pr, rc, f1 = curve(tp_scores[c], fp_scores[c], n_gt[c])
+        per_class.append({"name": classes[c], "precision": pr, "recall": rc, "f1": f1})
+        b = best(pr, rc, f1, n_gt[c])
+        sug_class.append(dict({"name": classes[c]}, **b) if b else {"name": classes[c], "threshold": None})
+    all_tp = [s for c in range(n_c) for s in tp_scores[c]]
+    all_fp = [s for c in range(n_c) for s in fp_scores[c]]
+    pr, rc, f1 = curve(all_tp, all_fp, sum(n_gt))
+    overall = best(pr, rc, f1, sum(n_gt))
+    return ({"thresholds": ts, "overall": {"precision": pr, "recall": rc, "f1": f1}, "perClass": per_class},
+            {"threshold": overall["threshold"] if overall else None, "overall": overall, "perClass": sug_class})
+
+
 def build_metrics(split, names, preds, gts, classes, conf, iou=0.5):
     """the metrics.json of a split: preds per image are the predictions at a low threshold (at most the `conf` given), gts per image"""
     n_c = len(classes)
@@ -307,8 +366,9 @@ def build_metrics(split, names, preds, gts, classes, conf, iou=0.5):
         tp, fp, gt = s["tp"], s["fp"], s["gt"]
         per_class.append({"name": classes[c], "gt": gt, "tp": tp, "fp": fp, "fn": gt - tp, "precision": round(tp / (tp + fp), 4) if tp + fp else 0.0,
                           "recall": round(tp / gt, 4) if gt else 0.0, "ap50": round(ap50[c], 4) if ap50[c] is not None else 0.0})
+    curve, suggested = threshold_sweep(preds, gts, classes, iou)
     return {"split": split, "images": len(names), "conf": conf, "iou": iou, "map": round(mp, 4), "map50": round(m50, 4), "perClass": per_class,
-            "misses": misses[:200], "falsePositives": fps[:200]}
+            "misses": misses[:200], "falsePositives": fps[:200], "suggested": suggested, "curve": curve}
 
 
 def box_xywh(b):
@@ -599,6 +659,8 @@ def cmd_train(args):
         t = eval_onnx(onnx_path, json_path, args.dataset, "test", None, conf=0.05)
         write_json(os.path.join(args.out, "metrics.test.json"), t)
     meta["map"], meta["map50"] = m["map"], m["map50"]
+    # the threshold to use on a camera: the best F1 on the held-out pictures (a short training gives low scores, a fixed 0.25 misses most boxes)
+    meta["suggestedConf"] = m["suggested"]["threshold"]
     write_json(json_path, meta)
     ev = {"event": "done", "onnx": onnx_path, "modelJson": json_path, "map": m["map"], "map50": m["map50"], "elapsedSec": round(time.time() - t_start, 1)}
     emit(ev)
