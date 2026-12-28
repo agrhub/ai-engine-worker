@@ -5,10 +5,13 @@ openvocab-<version>.tar.gz. The worker's openvocab backend runs a model folder w
 same files for its draft model.
 
     make_openvocab_pack.py --version 2026.12.1 --out OUT --model owlvit=DIR[,source=Xenova/owlvit-base-patch32] [--model owlv2=DIR...]
-                           [--default owlvit]
+                           [--default owlvit] [--vendor DIST]
 
 DIR holds config.json, preprocessor_config.json, the tokenizer files, onnx/model.onnx (fp32, used to build and check the class head),
 and optionally onnx/model_fp16.onnx and onnx/model_quantized.onnx (the worker runs model_quantized.onnx on the CPU by default).
+DIST is the dist folder of the npm package @huggingface/transformers (the version CamOS's draft engine is written for, 3.8.1): its
+transformers.min.js and the onnxruntime-web WebGPU/wasm files go to vendor/ of the pack, so the browser runtime of the draft model is
+installed with the pack and is not part of the CamOS war.
 Needs numpy, onnx and onnxruntime.
 """
 import argparse
@@ -22,6 +25,7 @@ import tarfile
 FILES = ["config.json", "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "vocab.json",
          "merges.txt", "onnx/model.onnx", "onnx/model_fp16.onnx", "onnx/model_quantized.onnx"]
 REQUIRED = ["config.json", "vocab.json", "merges.txt", "onnx/model.onnx", "onnx/model_quantized.onnx"]
+VENDOR_FILES = ["transformers.min.js", "ort-wasm-simd-threaded.jsep.mjs", "ort-wasm-simd-threaded.jsep.wasm"]
 HEAD_BIASES = ["class_head.dense0.bias", "class_head.logit_shift.bias", "class_head.logit_scale.bias"]
 
 
@@ -112,6 +116,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--model", action="append", required=True, help="name=DIR[,source=REPO]")
     ap.add_argument("--default")
+    ap.add_argument("--vendor", help="dist folder of @huggingface/transformers: the browser runtime of the draft model")
     a = ap.parse_args()
     if not a.version.replace(".", "").replace("-", "").isalnum():
         raise SystemExit("bad version %s" % a.version)
@@ -151,6 +156,19 @@ def main():
     manifest["default"] = a.default or sorted(manifest["models"])[0]
     if manifest["default"] not in manifest["models"]:
         raise SystemExit("the default model %s is not in the pack" % manifest["default"])
+    if a.vendor:
+        pkg = os.path.join(a.vendor, "..", "package.json")
+        missing = [f for f in VENDOR_FILES if not os.path.isfile(os.path.join(a.vendor, f))]
+        if missing:
+            raise SystemExit("%s lacks %s" % (a.vendor, ", ".join(missing)))
+        os.makedirs(os.path.join(root, "vendor"))
+        files = {}
+        for f in VENDOR_FILES:
+            dst = os.path.join(root, "vendor", f)
+            shutil.copyfile(os.path.join(a.vendor, f), dst)
+            files[f] = {"sha256": sha256(dst), "bytes": os.path.getsize(dst)}
+        version = json.load(open(pkg, encoding="utf-8")).get("version") if os.path.isfile(pkg) else None
+        manifest["vendor"] = {"package": "@huggingface/transformers", "version": version, "license": "Apache-2.0", "files": files}
     with open(os.path.join(root, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, sort_keys=True)
     archive = os.path.join(a.out, "openvocab-%s.tar.gz" % a.version)
