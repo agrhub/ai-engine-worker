@@ -40,6 +40,13 @@ The folder inside the archive is the layout a host expects: `<workerRoot>/<platf
     "url": "https://store.agrhub.com/<path>/model-pack-2026.12.1.tar.gz",
     "size": 145443887,
     "sha256": "<hex>"
+  },
+  "openvocabPack": {
+    "version": "2026.12.1",
+    "url": "https://store.agrhub.com/<path>/openvocab-2026.12.1.tar.gz",
+    "size": 969628684,
+    "sha256": "<hex>",
+    "default": "owlvit"
   }
 }
 ```
@@ -48,6 +55,11 @@ The folder inside the archive is the layout a host expects: `<workerRoot>/<platf
   so the pack is not a GitHub asset: it is hosted on store.agrhub.com. It is covered by the same signature as the packages (its SHA-256 is in
   the signed manifest). The host installs the worker and the pack together and updates both with the worker.
 
+- `openvocabPack`: the open-vocabulary pack (OWL-ViT, later OWLv2 or another family), hosted on store.agrhub.com like the model pack and
+  covered by the same signature, but installed only on request (about 1 GB): custom models need it, cameras do not. Built by
+  `ci/make_openvocab_pack.py` from an ONNX export as Hugging Face publishes it (it adds `onnx/class_head.onnx`, checked against the full model,
+  and `manifest.json` with the SHA-256 of every file). The archive holds `manifest.json` and one folder per model; `default` names the model the
+  host uses. A newer family is a new pack version: the worker and the host need no change while the family is one the worker knows (owlvit, owlv2).
 - `extras`: packages that go with this worker version but are installed only on request, one entry per id, platform and flavour:
   `{"id": "trainer", "version": "0.4.0", "platform": "linux-x86_64", "flavour": "cpu", "file": "ai-engine-worker-trainer-0.4.0-linux-x86_64-cpu.tar.gz",
   "size": <bytes>, "sha256": "<hex>", "glibc": "2.28", "run": "camos_trainer/camos_trainer", "needs": []}`. The archive holds
@@ -76,6 +88,8 @@ openssl pkeyutl -verify -rawin -pubin -inkey release-signing.pub -in manifest.js
    `glibc.txt` in each artifact is the glibc of the build (the `glibc` of the manifest).
 2. Build the model pack when it changed (`python3 ci/make_model_pack.py <folder of the source models> <out>`, set `pack` in
    `ci/model-pack.json` first), upload it to store.agrhub.com, and put its version, URL, size and SHA-256 in `modelPack`.
+   Build the open-vocabulary pack when it changed (`python3 ci/make_openvocab_pack.py --version <v> --out <out> --model owlvit=<folder>,source=<repo>`),
+   upload it next to the model pack and put its version, URL, size, SHA-256 and default model in `openvocabPack`.
 3. Write `manifest.json`, sign it on the maintainer's machine (the private key is never given to the CI), check the signature with the public key.
 4. `gh release create v<VERSION> <assets...> --title "Worker <VERSION>" --notes-file <notes>`.
 5. Download the assets of the release again and check every SHA-256 against the manifest.

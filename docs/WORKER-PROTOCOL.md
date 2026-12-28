@@ -108,8 +108,13 @@ lines the recognition is less sure of. Lines are ordered by rows, then left to r
 Verified against the benchmark detections of CamOS/docs/bench for YOLO11n 640 and RT-DETR-R18 (same objects, IoU above 0.9), and on the Intel
 iGPU through DirectML.
 
-`openvocab` (Python worker, needs torch, transformers, numpy and opencv; absent from `backends` otherwise): open-vocabulary detection with OWLv2
-(Apache-2.0, `google/owlv2-base-patch16-ensemble`), where the text prompts are the classes. `load` takes `device` `cpu` or `cuda[:N]`, an optional
+`openvocab` (Python worker; in `backends` when ONNX Runtime, numpy and opencv are there, or torch and transformers): open-vocabulary detection with
+OWL-ViT or OWLv2 (Apache-2.0), where the text prompts are the classes. **With the open-vocabulary pack** (RELEASING.md, `openvocabPack`) `path` is one
+of its model folders (`config.json`, the CLIP tokenizer files, `onnx/model.onnx` and `onnx/class_head.onnx`): the model runs on ONNX Runtime, no
+torch, as the CamOS browser runs the same files (same tokenizer, same class head, so the same boxes); `options.dtype` picks `fp32` (default),
+`fp16` or `q8` (int8, faster to download, scores about a third lower on the CPU and is not faster there), `load` answers `decoder` `owlvit` or
+`owlv2`, and a path that is not a pack folder without torch is `NO_BACKEND` ("install the open-vocabulary pack"). OWL-ViT stretches the frame to
+768x768 (about 5 s per frame on 4 CPU cores in a VM); OWLv2 pads it to a 960x960 square. Without the pack (torch and transformers installed): `load` takes `device` `cpu` or `cuda[:N]`, an optional
 `path` (a local Hugging Face model directory; without it `options.model`, itself a hub id or a local directory, default the id above, fetched into the
 Hugging Face cache) and `options`: `queries` (the prompts, used verbatim; required), `classOf` (one project class index per query, default
 0..n-1; **-1 marks a negative query**: it is run like the others and answered with `classId` -1 and `label` = the query text, one group per negative
