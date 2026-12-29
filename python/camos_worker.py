@@ -13,7 +13,7 @@ import sys
 import time
 
 CONTRACT = 1
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 STARTED = time.time()
 
@@ -678,6 +678,9 @@ class OpenVocabBackend(object):
     def _image(self, frame):
         return OnnxBackend._image(self, frame)
 
+    def _boxes(self, boxes, w0, h0):
+        return unpad_boxes(boxes, w0, h0)
+
     def _predict(self, img):
         """(scores [N, Q] probabilities, boxes [N, 4] cx, cy, w, h as fractions of the padded square) of a BGR image"""
         torch = self.torch
@@ -701,11 +704,11 @@ class OpenVocabBackend(object):
         np = self.np
         h0, w0 = img.shape[:2]
         scores, boxes = self._predict(img)
-        found = merge_queries(scores, unpad_boxes(boxes, w0, h0), self.class_of, self.conf, self.iou, 10 ** 6)
+        found = merge_queries(scores, self._boxes(boxes, w0, h0), self.class_of, self.conf, self.iou, 10 ** 6)
         if tiles and tiles > 1:
             for (x, y, w, h) in self._tile_rects(w0, h0, tiles):
                 sc, bx = self._predict(img[y:y + h, x:x + w])
-                for c, s, (x1, y1, x2, y2), q in merge_queries(sc, unpad_boxes(bx, w, h), self.class_of, self.conf, self.iou, 10 ** 6):
+                for c, s, (x1, y1, x2, y2), q in merge_queries(sc, self._boxes(bx, w, h), self.class_of, self.conf, self.iou, 10 ** 6):
                     found.append((c, s, [(x + x1 * w) / w0, (y + y1 * h) / h0, (x + x2 * w) / w0, (y + y2 * h) / h0], q))
             found = self._nms_groups(found)
         found.sort(key=lambda d: -d[1])
@@ -785,6 +788,249 @@ class OpenVocabBackend(object):
         return out
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# openvocab backend on ONNX Runtime: the same OWL-ViT / OWLv2 detector as above from the files of the open-vocabulary pack (no torch, no
+# transformers), as the draft engine of the CamOS browser runs it, so a draft looks the same on the server and in the browser. The load `path`
+# is the folder of one model of the pack: config.json (model_type owlvit or owlv2), vocab.json and merges.txt (the CLIP tokenizer),
+# onnx/model.onnx (fp32, the default: the int8 model_quantized.onnx of options.dtype "q8" is faster but scores clear objects about a
+# third lower) and onnx/class_head.onnx. The export answers
+# logits, pred_boxes, text_embeds and image_embeds; the class head (dense0, logit_shift, logit_scale of the same weights) scores the patches
+# against any query embedding, which gives text queries (embedded once and kept) and image-guided search (the class embedding of the
+# predicted box that best covers an example).
+# ---------------------------------------------------------------------------------------------------------------------------------------
+
+OPENVOCAB_PROFILES = {
+    # input size, patch grid, padded to a square at the right and bottom (OWLv2) or stretched (OWL-ViT)
+    "owlvit": {"size": 768, "grid": 24, "pad": False},
+    "owlv2": {"size": 960, "grid": 60, "pad": True},
+}
+OPENVOCAB_DTYPES = {"fp32": "model.onnx", "fp16": "model_fp16.onnx", "q8": "model_quantized.onnx"}
+CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
+CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
+CLIP_MAX_TOKENS = 16   # what OWL-ViT and OWLv2 were trained with
+
+
+def _clip_bytes_to_unicode():
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("\xa1"), ord("\xac") + 1)) + list(range(ord("\xae"), ord("\xff") + 1))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return dict(zip(bs, [chr(c) for c in cs]))
+
+
+class ClipTokenizer(object):
+    """the byte-level BPE of CLIP from vocab.json and merges.txt, as the Hugging Face CLIPTokenizer pads and cuts for OWL-ViT (16 tokens,
+    start and end tokens, padding with the pad token of special_tokens_map.json, else 0); without ftfy (prompts are plain text)"""
+
+    def __init__(self, folder):
+        import re
+        with open(os.path.join(folder, "vocab.json"), encoding="utf-8") as f:
+            self.vocab = json.load(f)
+        with open(os.path.join(folder, "merges.txt"), encoding="utf-8") as f:
+            lines = [l for l in f.read().split("\n")[1:] if l.strip()]
+        self.ranks = {tuple(l.split()): i for i, l in enumerate(lines)}
+        self.byte_enc = _clip_bytes_to_unicode()
+        self.bos, self.eos = self.vocab["<|startoftext|>"], self.vocab["<|endoftext|>"]
+        self.pad, self.pad_text = 0, None
+        sp = os.path.join(folder, "special_tokens_map.json")
+        if os.path.isfile(sp):
+            with open(sp, encoding="utf-8") as f:
+                p = json.load(f).get("pad_token")
+            p = p.get("content") if isinstance(p, dict) else p
+            if isinstance(p, str) and p in self.vocab:
+                self.pad = self.vocab[p]
+                self.pad_text = p if not p.startswith("<|") else None
+        # \p{L}+ | \p{N} | [^\s\p{L}\p{N}]+ of CLIP, with the letters and digits of Python's re
+        self.pat = re.compile(r"<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[^\W\d_]+|\d|(?:[^\s\w]|_)+", re.IGNORECASE)
+        self.cache = {}
+
+    def _bpe(self, token):
+        if token in self.cache:
+            return self.cache[token]
+        word = list(token[:-1]) + [token[-1] + "</w>"]
+        while len(word) > 1:
+            rank, i = min((self.ranks.get((word[k], word[k + 1]), 1 << 30), k) for k in range(len(word) - 1))
+            if rank == 1 << 30:
+                break
+            a, b = word[i], word[i + 1]
+            out, j = [], 0
+            while j < len(word):
+                if j < len(word) - 1 and word[j] == a and word[j + 1] == b:
+                    out.append(a + b)
+                    j += 2
+                else:
+                    out.append(word[j])
+                    j += 1
+            word = out
+        self.cache[token] = word
+        return word
+
+    def ids(self, text):
+        text = " ".join(text.split()).lower()
+        out = []
+        # the pad token ("!" for OWL-ViT) is a special token: Hugging Face cuts it out of the text first and gives its own id
+        pieces = text.split(self.pad_text) if self.pad_text else [text]
+        for k, piece in enumerate(pieces):
+            if k:
+                out.append(self.pad)
+            for t in self.pat.findall(piece):
+                t = "".join(self.byte_enc[b] for b in t.encode("utf-8"))
+                out += [self.vocab[p] for p in self._bpe(t) if p in self.vocab]
+        return out
+
+    def batch(self, texts, length=CLIP_MAX_TOKENS):
+        """input_ids and attention_mask [len(texts), length] (int64): start, tokens cut to fit, end, padding"""
+        import numpy as np
+        ids = np.full((len(texts), length), self.pad, dtype=np.int64)
+        mask = np.zeros((len(texts), length), dtype=np.int64)
+        for k, t in enumerate(texts):
+            row = [self.bos] + self.ids(t)[:length - 2] + [self.eos]
+            ids[k, :len(row)] = row
+            mask[k, :len(row)] = 1
+        return ids, mask
+
+
+def openvocab_onnx_folder(path):
+    """whether `path` is a model folder of the open-vocabulary pack (an ONNX export with its class head)"""
+    return bool(path) and os.path.isfile(os.path.join(path, "config.json")) and os.path.isfile(os.path.join(path, "onnx", "class_head.onnx"))
+
+
+class OpenVocabOnnxBackend(OpenVocabBackend):
+    name = "openvocab"
+
+    def __init__(self, options):
+        import numpy as np
+        import cv2
+        import onnxruntime as ort
+        self.np, self.cv2 = np, cv2
+        o = parse_openvocab_options(options)
+        self.queries, self.class_of, self.names = o["queries"], o["classOf"], o["classes"]
+        self.conf, self.iou, self.max_det, self.template = o["conf"], o["iou"], o["maxDetections"], o["template"]
+        folder = options.get("path")
+        if not openvocab_onnx_folder(folder):
+            raise WorkerError("BAD_MODEL", "%s is not a model folder of the open-vocabulary pack" % folder)
+        try:
+            with open(os.path.join(folder, "config.json"), encoding="utf-8") as f:
+                family = json.load(f).get("model_type")
+        except (OSError, ValueError) as e:
+            raise WorkerError("BAD_MODEL", "cannot read %s/config.json: %s" % (folder, e))
+        if family not in OPENVOCAB_PROFILES:
+            raise WorkerError("BAD_MODEL", "the open-vocabulary model is %s; this worker knows %s" % (family, ", ".join(sorted(OPENVOCAB_PROFILES))))
+        self.decoder = family
+        p = OPENVOCAB_PROFILES[family]
+        self.size, self.grid, self.pad = p["size"], p["grid"], p["pad"]
+        dtype = options.get("dtype", "fp32")
+        if dtype not in OPENVOCAB_DTYPES:
+            raise WorkerError("BAD_MODEL", "dtype is one of %s" % ", ".join(sorted(OPENVOCAB_DTYPES)))
+        model = os.path.join(folder, "onnx", OPENVOCAB_DTYPES[dtype])
+        if not os.path.isfile(model):
+            raise WorkerError("BAD_MODEL", "the pack has no %s" % OPENVOCAB_DTYPES[dtype])
+        self.device = options.get("device", "cpu")
+        d = (self.device or "cpu").lower()
+        providers = ["CPUExecutionProvider"]
+        if d == "cuda" or d.startswith("cuda:"):
+            if "CUDAExecutionProvider" not in ort.get_available_providers():
+                raise WorkerError("NO_DEVICE", "ONNX Runtime has no CUDA here")
+            providers = [("CUDAExecutionProvider", {"device_id": int(d.split(":")[1]) if ":" in d else 0}), "CPUExecutionProvider"]
+        elif d != "cpu":
+            raise WorkerError("NO_DEVICE", "the openvocab backend runs on cpu or cuda[:N], not %s" % self.device)
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = o["threads"]
+        try:
+            self.session = ort.InferenceSession(model, so, providers=providers)
+            hs = ort.SessionOptions()
+            hs.intra_op_num_threads = 1
+            self.head = ort.InferenceSession(os.path.join(folder, "onnx", "class_head.onnx"), hs, providers=["CPUExecutionProvider"])
+            self.tokenizer = ClipTokenizer(folder)
+        except Exception as e:
+            raise WorkerError("BAD_MODEL", "cannot load the open-vocabulary model %s: %s" % (folder, str(e)[:300]))
+        self.dev = d
+        self.prompts = [self.template.format(q) for q in self.queries] if self.template else list(self.queries)
+        self.text = None   # the embeddings of the prompts, [Q, 512], from the first frame
+        self._predict(np.full((64, 64, 3), 114, np.uint8))   # warm: the model is ready when load answers
+
+    def _pixels(self, img):
+        """the [1, 3, size, size] float input of a BGR image (CLIP mean and std), padded with grey at the right and bottom for OWLv2"""
+        np, cv2 = self.np, self.cv2
+        h0, w0 = img.shape[:2]
+        rgb = np.ascontiguousarray(img[:, :, ::-1])
+        if self.pad:
+            k = self.size / float(max(h0, w0))
+            w1, h1 = max(1, int(round(w0 * k))), max(1, int(round(h0 * k)))
+            canvas = np.full((self.size, self.size, 3), 128, np.uint8)
+            canvas[:h1, :w1] = cv2.resize(rgb, (w1, h1), interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+        else:
+            k = min(self.size / float(w0), self.size / float(h0))
+            canvas = cv2.resize(rgb, (self.size, self.size), interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+        x = (canvas.astype(np.float32) / 255.0 - np.array(CLIP_MEAN, np.float32)) / np.array(CLIP_STD, np.float32)
+        return np.ascontiguousarray(x.transpose(2, 0, 1)[None])
+
+    def _vision(self, img, texts):
+        """(text_embeds [len(texts), 512], image_embeds [1, N, 768], pred_boxes [N, 4]) of a BGR image"""
+        ids, mask = self.tokenizer.batch(texts)
+        out = dict(zip([o.name for o in self.session.get_outputs()],
+                       self.session.run(None, {"input_ids": ids, "attention_mask": mask, "pixel_values": self._pixels(img)})))
+        ie = out["image_embeds"]
+        feats = ie.reshape(1, -1, ie.shape[-1]).astype(self.np.float32)
+        return out["text_embeds"].reshape(len(texts), -1).astype(self.np.float32), feats, out["pred_boxes"][0]
+
+    def _head(self, feats, queries):
+        """(class_embeds [N, 512], logits [N, Q]) of the patches against query embeddings [Q, 512]"""
+        q = self.np.asarray(queries, dtype=self.np.float32).reshape(1, -1, 512)
+        ce, lg = self.head.run(["class_embeds", "logits"], {"feats": feats, "query_embeds": q})
+        return ce[0], lg[0]
+
+    def _predict(self, img):
+        """(scores [N, Q] probabilities, boxes [N, 4] cx, cy, w, h as fractions of what the model saw) of a BGR image"""
+        np = self.np
+        texts = self.prompts if self.text is None else self.prompts[:1]
+        te, feats, boxes = self._vision(img, texts)
+        if self.text is None:
+            self.text = te
+        _, logits = self._head(feats, self.text)
+        return 1.0 / (1.0 + np.exp(-logits.astype(np.float64))), boxes
+
+    def _boxes(self, boxes, w0, h0):
+        """the predicted boxes as [x1, y1, x2, y2] fractions of the frame: the padding of OWLv2 undone; OWL-ViT stretched the frame"""
+        np = self.np
+        if self.pad:
+            return unpad_boxes(boxes, w0, h0)
+        b = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+        return np.clip(np.stack([b[:, 0] - b[:, 2] / 2, b[:, 1] - b[:, 3] / 2, b[:, 0] + b[:, 2] / 2, b[:, 1] + b[:, 3] / 2], 1), 0.0, 1.0)
+
+    def _similar(self, img, exemplars, threshold):
+        """image-guided search as the draft engine does it: each example box ([x, y, w, h] fractions) picks the class embedding of the predicted
+        box that covers it best; every patch is scored against them (the best): [(score, [x1, y1, x2, y2])], best first, NMS 0.3"""
+        np = self.np
+        h0, w0 = img.shape[:2]
+        _, feats, pb = self._vision(img, self.prompts[:1])
+        ce, _ = self._head(feats, np.zeros((1, 512), np.float32))
+        boxes = self._boxes(pb, w0, h0)
+        q = []
+        for (ex, ey, ew, eh) in exemplars:
+            e = np.array([ex, ey, ex + ew, ey + eh], dtype=np.float64)
+            ix = np.clip(np.minimum(boxes[:, 2], e[2]) - np.maximum(boxes[:, 0], e[0]), 0, None)
+            iy = np.clip(np.minimum(boxes[:, 3], e[3]) - np.maximum(boxes[:, 1], e[1]), 0, None)
+            inter = ix * iy
+            union = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1]) + (e[2] - e[0]) * (e[3] - e[1]) - inter
+            v = np.where(union > 0, inter / np.maximum(union, 1e-12), 0)
+            if v.max() > 0:
+                q.append(ce[int(v.argmax())])
+        if not q:
+            return []
+        _, logits = self._head(feats, np.stack(q))
+        scores = 1.0 / (1.0 + np.exp(-logits.max(1).astype(np.float64)))
+        keep = np.nonzero(scores >= threshold)[0]
+        if not len(keep):
+            return []
+        b, s = boxes[keep], scores[keep]
+        return [(float(s[i]), b[i].tolist()) for i in nms(b, s, 0.3)][:SIMILAR_MAX]
+
+
 try:
     import numpy  # noqa: F401
     import cv2  # noqa: F401
@@ -794,13 +1040,24 @@ try:
 except ImportError as _e:
     log("no onnx backend: %s" % _e)
 
+def open_vocab(options):
+    """the openvocab backend of a load: ONNX Runtime for a model folder of the open-vocabulary pack, else torch (a Hugging Face id or folder)"""
+    if openvocab_onnx_folder(options.get("path")):
+        return OpenVocabOnnxBackend(options)
+    if not _OPENVOCAB_TORCH:
+        raise WorkerError("NO_BACKEND", "no open-vocabulary model: install the open-vocabulary pack (path = one of its model folders)")
+    return OpenVocabBackend(options)
+
+
+_OPENVOCAB_TORCH = False
 try:
     # found, not imported: importing torch takes seconds and `hello` must answer at once; a broken install is NO_BACKEND at load
     import importlib.util
-    if all(importlib.util.find_spec(_m) is not None for _m in ("numpy", "cv2", "torch", "transformers")):
-        BACKENDS["openvocab"] = OpenVocabBackend
+    _OPENVOCAB_TORCH = all(importlib.util.find_spec(_m) is not None for _m in ("numpy", "cv2", "torch", "transformers"))
+    if _OPENVOCAB_TORCH or "onnx" in BACKENDS:
+        BACKENDS["openvocab"] = open_vocab
     else:
-        log("no openvocab backend: torch, transformers, numpy and opencv are needed")
+        log("no openvocab backend: onnxruntime (with the open-vocabulary pack), or torch and transformers, are needed")
 except (ImportError, ValueError) as _e:
     log("no openvocab backend: %s" % _e)
 
