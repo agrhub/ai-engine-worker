@@ -21,7 +21,7 @@ import sys
 import time
 
 BASE = "PekingU/rtdetr_r18vd"
-TRAINER_VERSION = "0.4.0"
+TRAINER_VERSION = "0.5.0"
 
 
 def base_name(args):
