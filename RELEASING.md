@@ -47,6 +47,12 @@ The folder inside the archive is the layout a host expects: `<workerRoot>/<platf
     "size": 969628684,
     "sha256": "<hex>",
     "default": "owlvit"
+  },
+  "facePack": {
+    "version": "2027.01.1",
+    "url": "https://store.agrhub.com/<path>/face-2027.01.1.tar.gz",
+    "size": 144410099,
+    "sha256": "<hex>"
   }
 }
 ```
@@ -61,6 +67,10 @@ The folder inside the archive is the layout a host expects: `<workerRoot>/<platf
   and `manifest.json` with the SHA-256 of every file). The archive holds `manifest.json`, one folder per model and `vendor/` (the browser runtime
   of the CamOS draft model: transformers.js and the onnxruntime-web files, so no AI library is packed into the CamOS war); `default` names the model the
   host uses. A newer family is a new pack version: the worker and the host need no change while the family is one the worker knows (owlvit, owlv2).
+- `facePack`: the face pack of CamOS FaceID (agrhub/CamOS#466): the SeetaFace SDK jar (Java classes and its native libraries) and the
+  SeetaFace models, which used to be packed into the CamOS war. Hosted on store.agrhub.com and covered by the same signature; installed
+  only on request (FaceID needs it, the worker does not use it) into `<workerRoot>/face`. Built by `ci/make_face_pack.py`: the archive holds
+  `manifest.json` (`kind` "face", `version`, the SHA-256 and size of every file), `lib/<sdk>.jar` and `models/*.csta`.
 - `extras`: packages that go with this worker version but are installed only on request, one entry per id, platform and flavour:
   `{"id": "trainer", "version": "0.4.0", "platform": "linux-x86_64", "flavour": "cpu", "file": "ai-engine-worker-trainer-0.4.0-linux-x86_64-cpu.tar.gz",
   "size": <bytes>, "sha256": "<hex>", "glibc": "2.28", "run": "camos_trainer/camos_trainer", "needs": []}`. The archive holds
@@ -91,6 +101,8 @@ openssl pkeyutl -verify -rawin -pubin -inkey release-signing.pub -in manifest.js
    `ci/model-pack.json` first), upload it to store.agrhub.com, and put its version, URL, size and SHA-256 in `modelPack`.
    Build the open-vocabulary pack when it changed (`python3 ci/make_openvocab_pack.py --version <v> --out <out> --model owlvit=<folder>,source=<repo> --vendor <node_modules/@huggingface/transformers/dist of version 3.8.1>`),
    upload it next to the model pack and put its version, URL, size, SHA-256 and default model in `openvocabPack`.
+   Build the face pack when it changed (`python3 ci/make_face_pack.py --version <v> --sdk seeta-sdk-platform-<v>.jar --models <folder of the .csta models> --out <out>`),
+   upload it next to the model pack and put its version, URL, size and SHA-256 in `facePack`.
 3. Write `manifest.json`, sign it on the maintainer's machine (the private key is never given to the CI), check the signature with the public key.
 4. `gh release create v<VERSION> <assets...> --title "Worker <VERSION>" --notes-file <notes>`.
 5. Download the assets of the release again and check every SHA-256 against the manifest.
